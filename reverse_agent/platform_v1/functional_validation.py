@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Sequence
 
 from reverse_agent.executor_neutral.core import _snapshot_workspace, SnapshotIndirectionError
-from .repository_workspace import git_identity_environment, resolve_repository_workspace
+from .repository_workspace import git_identity_environment, is_offline_app, resolve_repository_workspace
 from .run_store import TaskStoreError
 from .required_review_artifact import validate_required_artifacts
 
@@ -468,6 +468,14 @@ def git_output(root: Path, *args: str, missing_ref_ok: bool = False, env: Mappin
 def repository_base(repository: str) -> str:
     """Freeze the configured base ref, locally fetched main, or HEAD in an unfetched checkout."""
     binding = resolve_repository_workspace(repository)
+    if is_offline_app(repository):
+        # A new tool starts at the empty seed. Follow-ups already pin the selected save.
+        from .local_apps import app_seed
+        return app_seed(binding.repo_dir, repository)
+    if binding.mode == "directory":
+        # Non-Git plain directories have no commit SHA; do not fail admission/start
+        # with functional_git_observation_failed.
+        return ""
     env = git_identity_environment()
     base_ref = os.environ.get("REVERSE_AGENT_BASE_REF", "").strip()
     if base_ref:
@@ -1077,7 +1085,9 @@ def _require_reviewed(root: Path, tree: str, path: Path) -> None:
         raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}")
 
 
-def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: str) -> None:
+def _require_reviewed_runner_inputs(
+    check: Mapping[str, Any], root: Path, tree: str, *, excluded_scratch: tuple[Path, ...] = (),
+) -> None:
     """Refuse a check whose runner would load configuration the review never saw (#1605).
 
     A runner may prefer an untracked file over a tracked one (vitest picks an
@@ -1142,6 +1152,8 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
         )
     for relative in untracked:
         path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if any(path.is_relative_to(scratch) for scratch in excluded_scratch):
+            continue  # Local delivery also passes these exact paths to pytest --ignore.
         if relative.endswith("/"):
             if pytest_may_load(path, directory=True):
                 conftest_candidates.update(
@@ -1172,7 +1184,9 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
                 _require_reviewed(root, tree, setup)
 
 
-def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
+def _run_check(
+    check: Mapping[str, str], root: Path, *, excluded_scratch: tuple[Path, ...] = (),
+) -> dict[str, Any]:
     profile = check["profile_id"]
     missing = _missing_targets([check], root)
     if missing:
@@ -1192,6 +1206,7 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
         report_kind = "junit"
         if profile == "python_pytest":
             argv.extend([f"--rootdir={cwd}", f"--junitxml={report}"])
+            argv.extend(f"--ignore={path}" for path in excluded_scratch)
             for target in check.get("targets", ()):
                 path = cwd.joinpath(*PurePosixPath(target).parts).resolve()
                 if not path.is_relative_to(root) or not path.exists():
@@ -1225,6 +1240,38 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
         if result["timed_out"]:
             result["test_report"]["accepted"] = False
         return result
+
+
+def check_local_delivery(profile: str, root: Path, head: str) -> tuple[int, str, str, str]:
+    """Return the checked Git tree only on success, for comparison with the delivery commit."""
+    check = {"profile_id": profile, "working_directory": "."}
+    if profile not in _CATALOG:
+        return -1, "", "project_validation_unavailable", ""
+    try:
+        _, tree, _, hygiene = _snapshot_workspace(root, head)
+        if hygiene["exit_code"]:
+            return -1, "", "functional_patch_hygiene_failed", ""
+        # A restricted Windows worker may leave private pytest temp directories.
+        # Only exclude confirmed, untracked scratch absent from the delivery tree.
+        excluded = ()
+        if profile == "python_pytest":
+            from reverse_agent.executor_neutral.core import _ignored_native_scratch
+            excluded = tuple(p for p in root.iterdir() if _ignored_native_scratch(p)
+                             and not git_output(root, "ls-tree", tree, "--", p.name))
+        _require_reviewed_runner_inputs(check, root, tree, excluded_scratch=excluded)
+        observed = _run_check(check, root, excluded_scratch=excluded)
+        if git_output(root, "rev-parse", "HEAD") != head or _snapshot_workspace(root, head)[1] != tree:
+            return -1, "", "functional_artifact_changed_during_checks", ""
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TaskStoreError) as exc:
+        reason = str(exc).split(":", 1)[0] if isinstance(exc, TaskStoreError) else "functional_observation_failed"
+        return -1, "", reason, ""
+    report = observed["test_report"]
+    summary = f"通过 {report['passed']}，失败 {report['failed']}，跳过 {report['skipped']}"
+    if observed["timed_out"]:
+        return -1, summary, "check_timeout", ""
+    if observed["exit_code"] or not report["accepted"]:
+        return observed["exit_code"] or 1, summary, "functional_check_failed" if report["failed"] else "functional_check_not_run", ""
+    return 0, summary, "", tree
 
 
 def _failure_item(case: Any, problem: Any) -> dict[str, str]:
@@ -1732,8 +1779,8 @@ def run_task_validation(store: Any, task_id: str, *, worktree: str | Path, base_
     return FUNCTIONAL_COMMAND_ID, 0 if result["passed"] else 1, result["reason"], identity
 
 
-def functional_evidence(task: Any) -> dict[str, Any]:
-    """Safe read-only proof projection; stale/missing/fixture results never verify."""
+def functional_evidence(task: Any, *, include_check_targets: bool = False) -> dict[str, Any]:
+    """Safe read-only proof; approved paths are opt-in for the task UI."""
     if isinstance(task, Mapping):
         from types import SimpleNamespace
         task = SimpleNamespace(**task)
@@ -1776,15 +1823,23 @@ def functional_evidence(task: Any) -> dict[str, Any]:
         verified = (consistent and input_matches and result["passed"] is True and result["verified"] is True
                     and result["status"] == "VERIFIED" and task.executor_kind in {"opencode", "codex", "claude_code"}
                     and type(task.validation_exit_code) is int and task.validation_exit_code == 0)
+        public_checks = []
+        for index, item in enumerate(checks):
+            check = {key: item[key] for key in ("profile_id", "working_directory", "exit_code", "timed_out",
+                     "duration_ms", "output_digest", "output_bytes", "output_truncated", "test_report")}
+            if include_check_targets and index < len(contract["checks"]) and identities[index] == contract["checks"][index]:
+                # Scope comes from the approved, normalized contract, never from argv or output.
+                targets = contract["checks"][index].get("targets")
+                if targets is not None:
+                    # An undisplayable scope is not an unscoped check: fail closed in the UI.
+                    check["targets"] = targets if all(target.isprintable() for target in targets) else []
+            public_checks.append(check)
         return {"status": "VERIFIED" if verified else ("FIXTURE_VERIFIED" if consistent
                 and result["status"] == "FIXTURE_VERIFIED" else "FAILED"), "verified": verified,
                 "contract_digest": digest(contract), "result_digest": identity,
                 "run_id": result.get("run_id", ""), "lease_epoch": result.get("lease_epoch"),
                 "base_commit": result["base_commit"], "head": result["head_after"],
-                "tree": result["tree_after"], "checks": [
-                    {key: item[key] for key in ("profile_id", "working_directory", "exit_code", "timed_out",
-                     "duration_ms", "output_digest", "output_bytes", "output_truncated", "test_report")}
-                    for item in checks], "reason": result["reason"],
+                "tree": result["tree_after"], "checks": public_checks, "reason": result["reason"],
                 **({"artifact_input": {"plan_task_id": consumed["producer"]["plan_task_id"],
                     "task_id": consumed["producer"]["task_id"], "execution_id": consumed["producer"]["execution_id"],
                     "commit": consumed["producer"]["commit"], "tree": consumed["producer"]["tree"],

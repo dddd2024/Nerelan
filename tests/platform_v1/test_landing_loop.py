@@ -2360,8 +2360,6 @@ def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_contr
          "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
     ]).goal
     goals.approve(g2.id, expected_revision=g2_planned.revision)
-    goals.launch(g2.id, expected_revision=g2_planned.revision, window_id=goal.window_id)
-    other_task_id = control.list_goal_tasks(g2.id)[0]["task_id"]
 
     s["payload"]["choices"][0]["message"]["content"] = ACCEPT if verdict == "ACCEPT" else REJECT
     review_entered = threading.Event()
@@ -2370,14 +2368,14 @@ def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_contr
 
     def gated_chat(handle, body):
         review_entered.set()
-        assert allow_reply.wait(timeout=5.0)
+        assert allow_reply.wait(timeout=15.0)
         s["calls"].append(body)
         return s["payload"]
 
     monkeypatch.setattr(transport, "chat", gated_chat)
 
     def execute_task(task_id):
-        if task_id == other_task_id:
+        if control.goal_id_for_task(task_id) == g2.id:
             other_entered.set()
             for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
                 s["store"].transition_to(task_id, st)
@@ -2407,18 +2405,30 @@ def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_contr
     coordinator.start()
     try:
         assert review_entered.wait(timeout=5.0)
+        assert coordinator.status()["inflight_task_count"] == 1
+        # The reviewer owns a slot before the other step is eligible. Queue
+        # order for pre-launched Goals can vary with their creation timestamps.
+        goals.launch(g2.id, expected_revision=g2_planned.revision, window_id=goal.window_id)
+        other_task_id = control.list_goal_tasks(g2.id)[0]["task_id"]
         ticks_at_hold = coordinator.status()["ticks"]
         deadline = time.monotonic() + 2.0
         while coordinator.status()["ticks"] < ticks_at_hold + 2 and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert coordinator.status()["ticks"] > ticks_at_hold
+        # The counter increments at tick start. Two increments guarantee
+        # at least one complete scheduling pass began after the launch.
+        assert coordinator.status()["ticks"] >= ticks_at_hold + 2
         assert github.comments == {}
 
         if slots == 2:
             assert other_entered.wait(timeout=3.0)
         else:
-            time.sleep(0.25)
             assert not other_entered.is_set()
+            assert s["store"].get_task(other_task_id).status == "QUEUED"
+            assert other_task_id in control.runnable_tasks(
+                goal.window_id, respect_attempt_limits=True, respect_reservation_limits=True,
+            )
+            # An admitted task can still be QUEUED while its worker starts.
+            assert coordinator.status()["inflight_task_count"] == 1
 
         allow_reply.set()
         deadline = time.monotonic() + 15.0
@@ -2441,6 +2451,7 @@ def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_contr
         allow_reply.set()
         coordinator.stop(timeout=10.0)
 
+    assert other_entered.is_set()
     assert published == [producer.id]
     assert len(s["calls"]) == 1
     assert len(github.comments) == 1

@@ -262,7 +262,12 @@ def parse_quotas(payload: Any, now: datetime, max_age_seconds: float = 900) -> l
                             reason = "invalid_window"
                             normalized = []
                             break
-                        entry["free_until"] = promo_dt.isoformat()
+                        prior = _date(entry.get("free_until"))
+                        entry["free_until"] = min(prior, promo_dt).isoformat() if prior else promo_dt.isoformat()
+                        # promoUntil alone can describe a nonzero discount;
+                        # only freeUntil expressly promises a free interval.
+                        if promo_key == "freeUntil":
+                            entry["free_until_explicit"] = True
                 if reason == "invalid_window":
                     break
                 if "models" in window:
