@@ -3227,27 +3227,34 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             return False
         return False
 
-    def _account_for_other_roles(
+    def _account_for_gateway_coverage(
         self, raw: Sequence[sqlite3.Row], selected: list[Any], epoch: int,
     ) -> tuple[list[Any], int, int]:
-        """A task-wide gateway reading may omit another role or even a whole stage.
+        """A task-wide gateway reading can omit a role, a request or a known price.
 
         Use only the claim's uncharged rows. Overlap cannot grant a lower
         reservation charge or establish an exact account settlement.
         """
-        from .real_settlement import gateway_receipt_roles
+        from .real_settlement import gateway_receipt_roles, task_positive_identities
         from .run_store import reported_usage_cost
         from .usage_ledger import cost_equivalent_units
 
         extra_tokens = extra_cost = 0
         local_kinds = {"assistant_message", "step_finish", "native_summary"}
-        mixed = dict.fromkeys(r["execution_id"] for r in raw
-                              if r["role"] != "executor" and r["source_kind"] in local_kinds)
-        for execution in mixed:
+        for execution in dict.fromkeys(r["execution_id"] for r in raw if r["source_kind"] in local_kinds):
             meters = [r for r in selected if r["execution_id"] == execution and r["source_kind"] == "magpie_measured"]
             if not meters:
                 continue
             local = [r for r in raw if r["execution_id"] == execution and r["source_kind"] in local_kinds]
+            # Preserve the established single-executor fallback for incomplete
+            # local estimates. A measured message with explicit request IDs
+            # can, however, expose a short gateway read even without a price.
+            unpriced_single = all(r["role"] == "executor" and not r["cost_micro_units"] for r in local)
+            if unpriced_single and (
+                not any(r["status"] == "OBSERVED" and r["source_kind"] != "native_summary" for r in local)
+                or not task_positive_identities(self.task_store, local[0]["task_id"])[1]
+            ):
+                continue
             roles = gateway_receipt_roles(self.task_store, meters[0], local) if len(meters) == 1 else set()
             # Reuse the same step/message, price and coverage checks as Runs.
             details = [self.task_store._row_to_usage_observation(r) for r in local]
@@ -3272,6 +3279,10 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             # local floor even if all counts agree and the gateway is unpriced.
             subtotal = self.task_store.select_report_usage(details)
             known = [r for r in subtotal.rows if r.id not in subtotal.unresolved]
+            local_units = sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in known)
+            gateway_units = sum(cost_equivalent_units(r, unknown_as_zero=True) or 0 for r in meters)
+            if unpriced_single and local_units <= gateway_units:
+                continue
             local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees
             extra_cost += max(0, local_cost - sum(r["cost_micro_units"] or 0 for r in meters))
             if (roles and same_claim and not view.unresolved and not view.disputed_prices
@@ -3284,8 +3295,6 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             selected = [dict(r, status="UNKNOWN") if r["id"] in ids else r for r in selected]
             # The existing Owner fallback uses the larger of the reservation
             # and known work. Take the larger subtotal, never add both meters.
-            local_units = sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in known)
-            gateway_units = sum(cost_equivalent_units(r, unknown_as_zero=True) or 0 for r in meters)
             extra_tokens += max(0, local_units - gateway_units)
         return selected, extra_tokens, extra_cost
 
@@ -3387,7 +3396,7 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                 ]
                 role_tokens = role_cost = 0
                 if magpie_execs:
-                    observations, role_tokens, role_cost = self._account_for_other_roles(
+                    observations, role_tokens, role_cost = self._account_for_gateway_coverage(
                         all_observations, observations, epoch)
                 owner_window = window["confirmation_mode"] == OWNER_WINDOW_MODE
                 free_route = owner_window and self._task_route_is_free(cur, task_id)
