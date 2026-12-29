@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalThread } from "@/components/goal-thread";
@@ -7,6 +7,8 @@ import { StopLocalTask } from "@/components/stop-local-task";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery, ContinueVersion } from "@/components/desktop-assistants";
 import { prepareDesktopAssistant, type PlatformGoal } from "@/lib/platform-client";
+import { getDefaultModelControlClient } from "@/lib/model-control-client";
+import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { SettingsPage } from "@/routes/settings";
 
 const status = { codex: "managed_login_ready", claude_code: "managed_login_unavailable" };
@@ -178,12 +180,183 @@ it("never submits an automatic team after an explicit assistant choice failed", 
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
   expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("当前执行器状态已变化");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  const start = screen.getByRole("button", { name: "开始，直接创建并启动单任务" });
+  expect(start).toBeDisabled();
+  await user.click(start);
+  await user.click(screen.getByLabelText("描述最终目标"));
+  await user.keyboard("{Enter}");
+  expect(submit).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: /开始|下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "",
   }));
+});
+
+it("preserves an explicitly selected executor through status refresh and remount", async () => {
+  const bothReady = { codex: "managed_login_ready", claude_code: "managed_login_ready" };
+  const fetch = mock((path) => json({
+    executor_kind: path.endsWith("/claude_code") ? "claude_code" : "codex",
+    binding_ref: "native-ref", model_id: "offered",
+  }));
+  const submit = vi.fn(async () => {});
+  const user = userEvent.setup();
+  const view = renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={bothReady} />);
+  const objective = "用指定的助手修改已有项目";
+  await user.type(screen.getByLabelText("描述最终目标"), objective);
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  await screen.findByRole("button", { name: "Claude Code 已选用" });
+  const key = "nerelan.goal-composer.draft.v1";
+  const saved = window.sessionStorage.getItem(key)!;
+  expect(JSON.parse(saved)).toMatchObject({ objective, executorKind: "claude_code", bindingRef: "native-ref" });
+
+  view.rerender(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByTestId("goal-composer-blocked")).toHaveTextContent("已选执行器暂不可用");
+  expect(screen.getByRole("button", { name: "Codex" })).toHaveAttribute("aria-pressed", "false");
+  const start = screen.getByRole("button", { name: "开始，直接创建并启动单任务" });
+  expect(start).toBeDisabled();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+  await user.click(start);
+  await user.click(screen.getByLabelText("描述最终目标"));
+  await user.keyboard("{Enter}");
+  expect(submit).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+  view.unmount();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByLabelText("描述最终目标")).toHaveValue(objective);
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeDisabled();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+  await user.click(screen.getByRole("button", { name: "Codex" }));
+  await screen.findByRole("button", { name: "Codex 已选用" });
+  expect(JSON.parse(window.sessionStorage.getItem(key)!).operationId).not.toBe(JSON.parse(saved).operationId);
+  await user.click(screen.getByRole("button", { name: "开始，直接创建并启动单任务" }));
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ objective, executorKind: "codex", bindingRef: "" }));
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
+});
+
+it("defaults a pristine desktop draft once and preserves the displayed route", async ({ onTestFinished }) => {
+  const executors = vi.spyOn(getDefaultModelControlClient(), "listExecutors").mockResolvedValue([]);
+  onTestFinished(() => { executors.mockRestore(); });
+  const unavailable = { codex: "cli_unavailable", claude_code: "managed_login_unavailable" };
+  const claudeOnly = { codex: "cli_unavailable", claude_code: "managed_login_ready" };
+  const fetch = mock(() => json({}));
+  const submit = vi.fn(async () => {});
+  const user = userEvent.setup();
+  const view = renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={unavailable} />);
+  expect(screen.getByTestId("executor-empty-guide")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "开始，直接创建并启动单任务" })).toBeNull();
+
+  view.rerender(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(await screen.findByRole("button", { name: "Codex 已选用" })).toBeVisible();
+  await user.type(screen.getByLabelText("描述最终目标"), "使用已经显示的助手");
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeEnabled();
+  const key = "nerelan.goal-composer.draft.v1";
+  const saved = window.sessionStorage.getItem(key);
+  view.rerender(<GoalComposer busy={false} onSubmit={submit} assistantStatus={claudeOnly} />);
+  expect(screen.getByRole("button", { name: "Claude Code" })).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeDisabled();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+
+  view.rerender(<GoalComposer busy={false} onSubmit={submit} assistantStatus={unavailable} />);
+  expect(screen.getByTestId("executor-empty-guide")).toBeVisible();
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeDisabled();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+  expect(submit).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+  view.rerender(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByRole("button", { name: "Codex 已选用" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeEnabled();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+});
+
+it.each([undefined, false])("retains a legacy native pin without desktopChoice=%s", async (desktopChoice) => {
+  const key = "nerelan.goal-composer.draft.v1";
+  const stored = JSON.stringify({
+    objective: "使用原来指定的助手", repository: "dddd2024/Nerelan", executorKind: "claude_code",
+    teamMode: false, bindingRef: "native-ref", autonomyHours: 2,
+    operationId: "legacy-native-pin", confirmed: false, desktopChoice,
+  });
+  window.sessionStorage.setItem(key, stored);
+  const fetch = mock(() => json({}));
+  const submit = vi.fn(async () => {});
+  const user = userEvent.setup();
+  const view = renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByTestId("goal-composer-blocked")).toHaveTextContent("已选执行器暂不可用");
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeDisabled();
+  expect(window.sessionStorage.getItem(key)).toBe(stored);
+  view.rerender(<GoalComposer busy={false} onSubmit={submit}
+    assistantStatus={{ ...status, claude_code: "managed_login_ready" }} />);
+  expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "开始，直接创建并启动单任务" }));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    executorKind: "claude_code", bindingRef: "native-ref", operationId: "legacy-native-pin",
+  }));
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+});
+
+it("keeps a restored HTTP fixture plan-only even with a ready native executor", async () => {
+  const key = "nerelan.goal-composer.draft.v1";
+  const stored = JSON.stringify({
+    objective: "只验证平台流程", repository: "dddd2024/Nerelan", executorKind: "deterministic_fixture",
+    teamMode: false, bindingRef: "", autonomyHours: 2, operationId: "legacy-fixture-plan", confirmed: false,
+  });
+  window.sessionStorage.setItem(key, stored);
+  const fetch = mock(() => json({}));
+  const submit = vi.fn(async () => {});
+  const user = userEvent.setup();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByText(/无模型演练.*不能启动/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "开始，直接创建并启动单任务" })).toBeNull();
+  expect(window.sessionStorage.getItem(key)).toBe(stored);
+  await user.click(screen.getByRole("button", { name: "创建并审阅目标" }));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    executorKind: "deterministic_fixture", bindingRef: "", operationId: "legacy-fixture-plan",
+  }));
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+});
+
+it("never rewrites an edited automatic draft during late readiness, in-flight save or exact receipt retry", async ({ onTestFinished }) => {
+  const executors = vi.spyOn(getDefaultModelControlClient(), "listExecutors").mockResolvedValue([]);
+  onTestFinished(() => { executors.mockRestore(); });
+  const unavailable = { codex: "cli_unavailable", claude_code: "managed_login_unavailable" };
+  const fetch = mock(() => json({}));
+  let reject!: (error: Error) => void;
+  const pending = new Promise<void>((_, fail) => { reject = fail; });
+  const submit = vi.fn(async (_input: StartGoalInput) => {}).mockReturnValueOnce(pending);
+  const user = userEvent.setup();
+  const view = renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={unavailable} />);
+  const key = "nerelan.goal-composer.draft.v1";
+  await user.type(screen.getByLabelText("描述最终目标"), "保留这个自动路由需求");
+  const saved = window.sessionStorage.getItem(key);
+  const nextLabel = "下一步，保存需求并查看计划";
+  expect(screen.getByTestId("executor-empty-guide")).toBeVisible();
+  expect(screen.getByRole("button", { name: nextLabel })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: nextLabel }));
+  expect(submit).toHaveBeenCalledTimes(1);
+  const first = submit.mock.calls[0][0];
+  expect(first).toMatchObject({ executorKind: "opencode", teamMode: true, bindingRef: "" });
+
+  view.rerender(<GoalComposer busy onSubmit={submit} assistantStatus={status} />);
+  expect(screen.getByRole("button", { name: nextLabel })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "开始，直接创建并启动单任务" })).toBeNull();
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+  view.unmount();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  const next = screen.getByRole("button", { name: nextLabel });
+  expect(next).toBeDisabled();
+  await user.click(next);
+  expect(submit).toHaveBeenCalledTimes(1);
+  await act(async () => { reject(new Error("lost draft receipt")); });
+  await waitFor(() => expect(next).toBeEnabled());
+  expect(window.sessionStorage.getItem(key)).toBe(saved);
+  expect(screen.getByRole("button", { name: "Codex" })).toHaveAttribute("aria-pressed", "false");
+  await user.click(next);
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1][0]).toEqual(first);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
 });
 
 const failed = {

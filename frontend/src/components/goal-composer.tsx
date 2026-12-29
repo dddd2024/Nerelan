@@ -317,11 +317,14 @@ export function GoalComposer({
     return () => { active = false; };
   }, [clearSavedDraft, reportSubmissionError, restoredSave]);
 
-  // Auto-select the first usable executor on Home so users never hit an empty-selection error.
+  // Only a fresh, untouched draft may receive a desktop default.
+  // Restored drafts (including legacy choices) have a boolean desktopChoice.
   useEffect(() => {
-    if (!showAssistants || usableExecutors.length === 0) return;
-    const currentValid = draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind);
-    if (currentValid) return;
+    const current = draftRef.current;
+    if (!showAssistants || current.desktopChoice !== undefined || current.objective !== ""
+        || busy || restoredSave || savingDrafts.has(current.operationId)
+        || assistant.isPending || assistant.isError || picker.isPending || pickingRef.current
+        || usableExecutors.length === 0) return;
     const first = usableExecutors[0].id;
     const firstBinding = first === "codex"
       ? undefined
@@ -333,7 +336,8 @@ export function GoalComposer({
       bindingRef: firstBinding?.bindingId ?? "",
       desktopChoice: true,
     });
-  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind, replaceDraft]);
+  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind, draft.operationId,
+    busy, restoredSave, assistant.isPending, assistant.isError, picker.isPending, replaceDraft]);
 
   /*
    * Default the binding to one that exists rather than to a remembered name.
@@ -347,10 +351,13 @@ export function GoalComposer({
   }, [draft.teamMode, draft.executorKind, bindingTouched, bindingsQuery.data, usableBindings, replaceDraft]);
 
   function editDraft(patch: Partial<GoalComposerDraft>) {
+    const current = draftRef.current;
     replaceDraft({
-      ...draftRef.current,
-      ...(patch.bindingRef !== undefined && { desktopChoice: false }),
+      ...current,
       ...patch,
+      // Any deliberate edit retires pristine-default eligibility without
+      // changing the existing meaning of an explicit desktop selection.
+      desktopChoice: patch.desktopChoice ?? (patch.bindingRef !== undefined ? false : current.desktopChoice ?? false),
       operationId: createOperationId(),
     });
   }
@@ -371,15 +378,17 @@ export function GoalComposer({
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
   const needsAssistant = Boolean(selectedLocalProject?.offlineApp && !draft.desktopChoice);
-  // A failed explicit choice must never fall through to automatic team dispatch.
-  const choiceFailed = assistant.isError && (!draft.desktopChoice || draft.executorKind === assistant.variables);
+  // A failed explicit choice must not fall through to the previous route.
+  const choiceFailed = assistant.isError;
   const signedOut = draft.desktopChoice && (draft.executorKind === "codex" || draft.executorKind === "claude_code")
     && assistantStatus?.[draft.executorKind] === "managed_login_unavailable";
+  const selectedExecutorUnavailable = showAssistants && !draft.teamMode && draft.executorKind !== "deterministic_fixture"
+    && !usableExecutors.some((item) => item.id === draft.executorKind);
   const saving = busy || restoredSave?.operationId === draft.operationId;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
     repositoryReady &&
-    !bindingMissing && !choiceFailed && !signedOut &&
+    !bindingMissing && !choiceFailed && !signedOut && !selectedExecutorUnavailable &&
     !saving && !selecting;
 
   /*
@@ -397,6 +406,8 @@ export function GoalComposer({
     : needsAssistant ? "请选择执行器（Codex 或 Claude Code）。"
     : objectiveLength === 0
       ? null
+      : selectedExecutorUnavailable
+        ? "已选执行器暂不可用，请重新选择执行器或到设置里检查。"
       : (choiceFailed || signedOut)
         ? "当前通道不可用，请换一个执行器或到设置里检查。"
         : !repositoryReady
