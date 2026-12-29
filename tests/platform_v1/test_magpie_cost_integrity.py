@@ -489,3 +489,124 @@ def test_token_splits_do_not_manufacture_a_total_or_reduce_rate_pressure(tmp_pat
     conflict, = read_cache(path)
     assert conflict["tokens"]["input"] is conflict["tokens"]["output"] is None
     assert conflict["rate_pressure_tokens"] == 120
+
+
+def _codex_pair(source="gateway"):
+    return parse_usage_csv(
+        "time,agent,source,session,provider,session_account,served_model,input_tokens,output_tokens,"
+        "cost_usd,credits,request_id,response_id,status,rejected,handed_on\n"
+        "2026-11-04T12:00:00Z,codex,log,desktop,session-unknown,acct,gpt-5,10,2,0.1,,,resp_link,0,false,false\n"
+        f"2026-11-04T12:00:00Z,codex,{source},desktop,openai,acct,gpt-5,10,2,0.1,3,r1,resp_link,200,false,false\n")
+
+
+@pytest.mark.parametrize("source", ["", "gateway"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_unique_log_gateway_pair_is_one_call_across_refresh_and_restart(
+        tmp_path, monkeypatch, zero_attempt, source, reverse, split):
+    from reverse_agent.platform_v1 import magpie_usage_ingest as usage
+
+    log, gateway = _codex_pair(source)
+    rows = [gateway, log] if reverse else [log, gateway]
+    _, settle = zero_attempt
+    path = tmp_path / "cache.jsonl"
+    monkeypatch.setattr(usage, "magpie_executable", lambda *_: tmp_path / "unused")
+    batches = iter(([rows[0]], [rows[1]], rows[::-1]) if split else (rows, rows[::-1]))
+    monkeypatch.setattr(usage, "read_usage", lambda *args, **kwargs: next(batches))
+    if split:
+        assert usage.ingest(cache_path=path)["added"] == 1
+    current, projected = usage.ingest_window(cache_path=path)
+    assert current["added"] == (0 if split else 1)
+    assert current["cache_rows"] == current["facts"]["totals"]["requests"] == 1
+    assert projected == [gateway]
+    assert usage.ingest(cache_path=path)["added"] == 0
+    assert read_cache(path) == [gateway]
+    assert "resp_link" not in path.read_text(encoding="utf-8")
+    assert gateway["response_ref"] == log["response_ref"] and not log["request_id"]
+    for data in (rows, rows + rows[::-1], read_cache(path)):
+        totals = cost_facts(data)["totals"]
+        assert totals["requests"] == 1 and totals["quota_value_usd"] == 0.1
+        assert totals["reported_credits_total"] == 3
+        result = settle(data)
+        assert result["requests"] == 1 and result["credit_debit"] == 3
+        assert not result["confirmed_zero"]
+
+
+@pytest.mark.parametrize("change", [
+    {"account_id": "other"}, {"session": "other"}, {"session": None}, {"served_model": "other"},
+    {"rejected": True}, {"handed_on": True}, {"reported_cost_usd": 5}, {"source": "reported"},
+    {"tokens": {"input": 10, "output": 999}},
+])
+def test_unconfirmed_response_alias_never_certifies_a_second_charge(tmp_path, zero_attempt, change):
+    log, gateway = _codex_pair()
+    _, settle = zero_attempt
+    for index, rows in enumerate(([log, dict(gateway, **change)], [dict(gateway, **change), log])):
+        path = tmp_path / f"uncertain-{index}.jsonl"
+        for r in rows:
+            merge_into_cache([r], path=path)
+        assert merge_into_cache(reversed(rows), path=path) == 0
+        for data in (rows, read_cache(path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["requests"] == totals["unknown_cost"] == 2
+            assert totals["reported_credits_total"] is totals["spend_total"] is None
+            result = settle(data)
+            assert result["credit_debit"] is None and not result["attribution_complete"]
+
+
+def test_late_second_gateway_invalidates_a_previously_unique_pair(tmp_path):
+    log, gateway = _codex_pair()
+    other = dict(gateway, request_id="r2")
+    path = tmp_path / "usage.jsonl"
+    merge_into_cache([gateway, log], path=path)
+    assert read_cache(path) == [gateway]
+    merge_into_cache([other], path=path)
+    assert merge_into_cache([log, other, gateway], path=path) == 0
+    for rows in (read_cache(path), [other, log, gateway]):
+        totals = cost_facts(rows)["totals"]
+        assert totals["requests"] == totals["unknown_cost"] == 3
+        assert totals["reported_credits_total"] is None
+    unrelated = dict(gateway, response_ref="b" * 64)
+    assert cost_facts([log, unrelated])["totals"]["requests"] == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_alias_eviction_keeps_the_request_and_does_not_clear_conflict(tmp_path, reverse):
+    log, gateway = _codex_pair()
+    for i, copies in enumerate(([gateway, log], [gateway, log, dict(gateway, request_id="r2")])):
+        path = tmp_path / f"bounded-{i}.jsonl"
+        rows = copies[::-1] if reverse else copies
+        merge_into_cache(rows, path=path, limit=1)
+        row, = read_cache(path)
+        if i == 0:
+            assert row == gateway
+            assert merge_into_cache([log], path=path, limit=1) == 0
+            assert read_cache(path) == [gateway]
+        else:
+            assert row["usage_conflict"]
+            assert cost_facts([row])["totals"]["reported_credits_total"] is None
+
+
+def test_request_enrichment_upgrades_only_an_unambiguous_gateway(tmp_path):
+    log, gateway = _codex_pair()
+    old = {**gateway, "normalization_version": 4, "response_ref": None}
+    old.pop("source")
+    path = tmp_path / "old.jsonl"
+    merge_into_cache([old, log], path=path)
+    merge_into_cache([gateway], path=path)
+    assert read_cache(path) == [gateway]
+    for changed in ({"source": "reported"}, {"handed_on": True}, {"rejected": True}):
+        for rows in ([log, gateway, dict(gateway, **changed)], [dict(gateway, **changed), gateway, log]):
+            totals = cost_facts(rows)["totals"]
+            assert totals["requests"] == totals["unknown_cost"] == 2
+
+
+def test_collapsing_a_gateway_pair_does_not_unmask_a_third_local_row(tmp_path):
+    log, gateway = _codex_pair()
+    weak = dict(log, response_ref=None, provider="openai", reported_credits=3)
+    log = dict(log, provider="openai", reported_credits=3)
+    path = tmp_path / "mixed.jsonl"
+    merge_into_cache([log, weak, gateway], path=path)
+    for rows in ([log, weak, gateway], read_cache(path)):
+        totals = cost_facts(rows)["totals"]
+        assert totals["requests"] == 2 and totals["unknown_cost"] == 1
+        assert totals["quota_value_usd"] == 0.1 and totals["reported_credits_total"] is None

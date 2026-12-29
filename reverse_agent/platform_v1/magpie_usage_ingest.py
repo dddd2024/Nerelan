@@ -50,7 +50,7 @@ from ..model_access.quota_forecast import parse_time
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
-NORMALIZATION_VERSION = 4
+NORMALIZATION_VERSION = 5
 DEFAULT_LAST = "6h"
 DEFAULT_TIMEOUT = 25.0
 
@@ -139,12 +139,14 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not request_id and not time:
         return None
     agent = str(raw.get("agent") or "").strip().lower() or None
-    # Codex log rows in Magpie CSV carry a response ID even when the request
-    # ID is absent. Timestamps have only second precision. Keep these separate
-    # from provider request IDs and never retain the raw response handle.
+    # Both sides of a Codex log/gateway pair can carry the response ID.
+    # It is never a provider request ID. Retain only its digest.
+    source = raw.get("source")
+    if source == "":
+        source = "gateway"  # Magpie's own records leave this CSV cell empty.
     response = raw.get("response_id")
     response_ref = None
-    if (not request_id and agent == "codex" and raw.get("source") == "log"
+    if (agent == "codex" and (request_id or source == "log")
             and isinstance(response, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
         response_ref = hashlib.sha256(response.encode()).hexdigest()
     account = _account_id(raw.get("session_account") or raw.get("provider_account"))
@@ -156,6 +158,8 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "normalization_version": NORMALIZATION_VERSION,
         "request_id": request_id or None,
         "response_ref": response_ref,
+        "source": source if source in ("log", "gateway", "reported") else None,
+        "handed_on": _flag(raw.get("handed_on")),
         "time": time or None,
         # ``agent`` is the executor name (codex/claude/workbuddy). ``provider`` is
         # the vendor (anthropic/openai) and must never be used for attribution.
@@ -350,9 +354,19 @@ def rate_pressure_tokens(row: Mapping[str, Any]) -> int:
 
 
 def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, Any]:
+    if not a.get("response_ref") and b.get("response_ref"):
+        a, b = b, a  # A refreshed request can supply the digest an older cache omitted.
     left, right = a.get("tokens"), b.get("tokens")
     if left == right and not (a.get("token_conflict") or b.get("token_conflict")):
-        return a if not b.get("usage_conflict") and _same_charge(a, b) else _conflict(a)
+        contrary_ref = b.get("response_ref") and (
+            b["response_ref"] != a.get("response_ref")
+            or any(bool(a.get(k)) != bool(b.get(k)) for k in ("rejected", "handed_on"))
+            or ("source" in a and "source" in b and a["source"] != b["source"])
+            or a.get("served_model") != b.get("served_model")
+            or ((a.get("status") or 0) >= 400) != ((b.get("status") or 0) >= 400))
+        if contrary_ref or a.get("usage_conflict") or b.get("usage_conflict") or not _same_charge(a, b):
+            return _conflict(a)
+        return a
     # A disagreeing counter has no verified value. Keep the largest whole
     # observation for rate limits only, never the sum or a per-field maximum.
     result = _conflict(a)
@@ -369,10 +383,62 @@ def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, 
     return result
 
 
-def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False) -> tuple[
-        dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
+def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
+    """Corroborate one native response with one eligible Magpie gateway call."""
+    # v4 kept a response digest only for native Codex logs.
+    local = log.get("source") == "log" or (log.get("normalization_version") == 4 and "source" not in log)
+    if not local or request.get("source") not in ("", "gateway"):
+        return False
+    if any(row.get("usage_conflict") or row.get("rejected") or row.get("handed_on")
+           or (row.get("status") or 0) >= 400 for row in (log, request)):
+        return False
+    if (not _known_session(log) or not log.get("served_model") or not log.get("tokens")
+            or any(log.get(k) != request.get(k) for k in ("session", "served_model", "tokens"))):
+        return False
+    if (log.get("provider") and not unknown_session_provider(log["provider"])
+            and log["provider"] != request.get("provider")):
+        return False
+    return all(log.get(k) is None or log[k] == request.get(k)
+               for k in ("account_id", "reported_cost_usd", "reported_credits"))
+
+
+_RequestKey = tuple[str, str]
+_UsageIndex = dict[_RequestKey, Mapping[str, Any]]
+
+
+def _response_aliases(indexed: _UsageIndex, *, project: bool = False) -> dict[_RequestKey, _RequestKey]:
+    """Retain both source rows on disk so later collisions can revoke a match."""
+    groups: dict[str, list[_RequestKey]] = {}
+    for key, row in indexed.items():
+        ref = row.get("response_ref")
+        if row.get("agent") == "codex" and isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{64}", ref):
+            groups.setdefault(ref, []).append(key)
+    aliases = {}
+    for ref, keys in groups.items():
+        if len(keys) < 2:
+            continue
+        log = ("response", ref)
+        if len(keys) == 2 and log in keys:
+            request = keys[0] if keys[1] == log else keys[1]
+            if request[0] == "request" and _codex_pair(indexed[log], indexed[request]):
+                aliases[log] = request
+                continue
+        if project:
+            tokens = indexed[keys[0]].get("tokens")
+            disputed = any(indexed[k].get("tokens") != tokens for k in keys)
+            for key in keys:
+                conflict = _conflict(indexed[key])
+                if disputed:
+                    conflict["token_conflict"] = True
+                indexed[key] = conflict
+    return aliases
+
+
+def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False,
+                    aliases: dict[_RequestKey, _RequestKey] | None = None
+                    ) -> tuple[_UsageIndex, list[Mapping[str, Any]]]:
     """Use the same identity for cache overlap and per-task reconciliation."""
-    indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
+    indexed: _UsageIndex = {}
     anonymous = []
     for row in rows:
         rid = _reported_request_id(row)
@@ -392,10 +458,20 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             # A disagreement must survive cache reopen in either input order.
             indexed[key] = _combine_copies(previous, row)
 
+    # Check weak rows while both original sources are still visible.
     kinds = {kind for kind, _ in indexed}
-    if "legacy" not in kinds and (for_storage or not {"response", "local"} <= kinds):
-        return indexed, anonymous
+    if "legacy" in kinds or (not for_storage and {"response", "local"} <= kinds):
+        _resolve_local_overlaps(indexed, for_storage=for_storage)
+    if not for_storage and "request" in kinds:
+        linked = _response_aliases(indexed, project=True)
+        if aliases is not None:
+            aliases.update(linked)
+        for local in linked:
+            del indexed[local]
+    return indexed, anonymous
 
+
+def _resolve_local_overlaps(indexed: _UsageIndex, *, for_storage: bool) -> None:
     # Only supersede a matching old timestamp key. An ID-less row from a
     # modern export may be a separate call even if every counter matches.
     overlaps: dict[tuple[str, str], set[str | None]] = {}
@@ -422,7 +498,6 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             session = _known_session(row)
             if sessions and (None in sessions or not session or session in sessions):
                 indexed[key] = _conflict(row)
-    return indexed, anonymous
 
 
 def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -447,16 +522,35 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     return added
 
 
-def _refresh_cache(rows: Iterable[Mapping[str, Any]], path: Optional[Path], limit: int) -> tuple[
-        int, dict[tuple[str, str], Mapping[str, Any]]]:
+def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
+    ordered = sorted(known, key=lambda key: str(known[key].get("time") or ""))
+    kept = {key: known[key] for key in ordered[-limit:]}
+    if len(kept) < len(known):
+        # If trimming splits a confirmed pair, prefer the gateway record.
+        # Removing part of an ambiguous group must not certify the rest.
+        aliases = {}
+        before, _ = _index_requests(known.values(), aliases=aliases)
+        for local, request in aliases.items():
+            if local in kept and request not in kept:
+                del kept[local]
+                kept[request] = known[request]
+        after, _ = _index_requests(kept.values())
+        for key in kept:
+            if before.get(key, {}).get("usage_conflict") and not after.get(key, {}).get("usage_conflict"):
+                kept[key] = before[key]
+    return kept.values()
+
+
+def _refresh_cache(rows: Iterable[Mapping[str, Any]], path: Optional[Path], limit: int) -> tuple[int, _UsageIndex]:
     """Return the reconciled index before trimming the on-disk history."""
     target = Path(path) if path is not None else default_cache_path()
     previous, _ = _index_requests(_cached_rows(target), for_storage=True)
     known, _ = _index_requests(chain(previous.values(), rows), for_storage=True)
-    added = len(known) - len(previous)
     if known == previous:
         return 0, known
-    ordered = sorted(known.values(), key=lambda item: str(item.get("time") or ""))[-limit:]
+    previous_count = len(previous) - len(_response_aliases(previous))
+    added = max(0, len(known) - len(_response_aliases(known)) - previous_count)
+    ordered = _cache_tail(known, limit)
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
     try:
@@ -477,8 +571,10 @@ def _window_rows(rows: Iterable[Mapping[str, Any]], history: Iterable[Mapping[st
     # Reconcile against the other windows, but report only identities in this
     # export. Do this before the cache cap can evict a touched request.
     touched, anonymous = _index_requests(rows, for_storage=True)
-    resolved, _ = _index_requests(chain(history, touched.values()))
-    return [resolved[k] if k in resolved else _conflict(row) for k, row in touched.items()] + anonymous
+    aliases = {}
+    resolved, _ = _index_requests(chain(history, touched.values()), aliases=aliases)
+    keys = dict.fromkeys(aliases.get(key, key) for key in touched)
+    return [resolved[k] if k in resolved else _conflict(touched[k]) for k in keys] + anonymous
 
 
 def read_usage_window(rows: Iterable[Mapping[str, Any]], *,
@@ -541,7 +637,7 @@ def ingest_window(*, last: str = DEFAULT_LAST, timeout: float = DEFAULT_TIMEOUT,
     added, merged = _refresh_cache(rows, cache_path, CACHE_LIMIT)
     current = _window_rows(rows, merged.values())
     return {"available": True, "reason": None, "added": added, "rows": len(rows),
-            "facts": cost_facts(current), "cache_rows": min(len(merged), CACHE_LIMIT)}, current
+            "facts": cost_facts(current), "cache_rows": len(read_cache(cache_path))}, current
 
 
 def main(argv: Optional[list[str]] = None) -> int:
