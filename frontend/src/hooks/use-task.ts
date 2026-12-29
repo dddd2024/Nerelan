@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchTask,
   normalizeTaskActivity,
+  normalizeTaskState,
   publishTask,
   type PublishTaskInput,
 } from "@/lib/task-client";
@@ -28,18 +29,6 @@ const EMPTY_TASK: Task = {
 
 type UnknownEvent = Record<string, unknown> | undefined;
 type UnknownArray = Array<UnknownEvent>;
-
-function _state(v: unknown, fallback: Task["state"]): Task["state"] {
-  if (typeof v === "string" && (v in {
-    READY_FOR_HUMAN: 0,
-    RUNNING: 0,
-    BLOCKED_EXTERNAL: 0,
-    REWORK_REQUIRED: 0,
-    FAILED_TERMINAL: 0,
-    WAITING_FOR_OWNER: 0,
-  })) return v as Task["state"];
-  return fallback;
-}
 
 function _issueNumber(v: unknown): Task["issueNumber"] {
   return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
@@ -155,7 +144,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     id: String(source.id ?? raw.id ?? ""),
     title,
     issueNumber: _issueNumber(source.issueNumber ?? source.issue_number ?? raw.issue_number),
-    state: _state(source.state ?? raw.status, "WAITING_FOR_OWNER"),
+    state: normalizeTaskState(source.state ?? raw.status),
     riskTier: _riskTier(source.riskTier ?? source.risk_tier ?? raw.risk_tier),
     updatedAt: String(source.updatedAt ?? raw.updated_at ?? ""),
     blocker: (executionBlocker || publicationBlocker || undefined) as Task["blocker"],

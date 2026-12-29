@@ -4,7 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NewTaskComposer } from "@/components/new-task-composer";
 import { resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
 import { renderWithProviders } from "./test-utils";
-import { useCreateTask } from "@/hooks/use-tasks";
+import { useCreateTask, useTasks } from "@/hooks/use-tasks";
+import { useTask } from "@/hooks/use-task";
 
 const FAKE_REPOS = [
   {
@@ -46,6 +47,26 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     resetDefaultModelControlClientForTests();
   });
   afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+
+  it.each(["QUOTA_WAIT", "WAITING_FOR_OWNER"])("keeps quota pauses through list and detail hooks (%s)", async (state) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const nextAction = "Check available quota before continuing";
+    const task = { id: "paused", title: "Work in progress", status: "QUOTA_WAIT",
+      frontend_task: { id: "paused", state,
+        blocker: state === "QUOTA_WAIT" ? "quota_paused" : '{"checkpoint_id":"sample"}',
+        nextAction: state === "QUOTA_WAIT" ? nextAction : "Investigate failure classification" } };
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) =>
+      Response.json(String(url).endsWith("/api/tasks") ? { tasks: [task] } : task)));
+    const client = makeQueryClient();
+    const { result } = renderHook(() => ({ list: useTasks().data, detail: useTask("paused").data }), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await waitFor(() => expect(result.current.detail).toBeDefined());
+    await waitFor(() => expect(result.current.list).toHaveLength(1));
+    for (const row of [result.current.list?.[0], result.current.detail]) {
+      expect(row).toMatchObject({ state: "QUOTA_WAIT", blocker: "quota_paused", nextAction });
+    }
+  });
 
   it("keeps native Codex and its binding through the actual Task Hook HTTP serializer", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
