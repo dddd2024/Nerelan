@@ -862,6 +862,125 @@ def test_window_uses_only_attributable_observations(tmp_path, case):
     assert "UNRECONCILED" in render_markdown(report)
 
 
+@pytest.mark.parametrize("case", ["team", "single", "independent", "steps", "unmarked", "partial", "mismatch",
+                                  "late", "another_epoch", "matching_price", "conflicting_price",
+                                  "late_local", "late_message", "late_both"])
+def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_path, case):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    store, control, window, goal, tid = _completed_task_window(tmp_path)
+    single = case in {"single", "independent", "steps", "late_message", "late_both"}
+    store._conn.execute(
+        "UPDATE tasks SET status='READY_FOR_REVIEW', executor_kind='opencode', orchestration_mode=? WHERE id=?",
+        ("single" if single else "sequential_team", tid))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity,repository,goal_id,pr_number,head_sha,review_round,phase,next_attempt_ms)"
+        " VALUES ('sample',?,?,99,?,1,'COMPLETE',0)", (goal.repository, goal.id, "c" * 40))
+    task = store.get_task(tid)
+
+    def add(role, amount, source="assistant_message", suffix="", price=None):
+        key = f"msg-{role}{suffix}"
+        store.append_usage_observation(
+            tid, observation_id=key, execution_id=task.execution_id, role=role, model_id="gpt-5", provider_id="fixture",
+            source_kind=source, source_id=key, status="OBSERVED", input_units=amount, output_units=0,
+            cache_read_units=0, cache_write_units=0, reasoning_units=0, cost_micro_units=price)
+
+    roles = [("executor", 100_000)] if single else [("planner", 10_000), ("coder", 30_000), ("reviewer", 20_000)]
+    gateway = []
+    for role, amount in roles:
+        rid, session = f"rid-{role}", f"session-{role}"
+        meta = {"agent_session_id": session, "request_ids": [rid]}
+        store.add_event(tid, event_type="EXECUTOR_COMPLETED", title="receipt", metadata=meta)
+        if case != "unmarked":
+            store.add_event(tid, event_type="EXECUTOR_FINISHED", title="role",
+                            metadata=dict(meta, role=role, execution_id=task.execution_id))
+        if case not in {"matching_price", "conflicting_price", "late_local", "late_message", "late_both"}:
+            add(role, amount)
+        if case != "partial" or role != "reviewer":
+            wire = _wire(rid, 1, session=session, model="gpt-5", **{"in": amount, "out": int(case == "mismatch")})
+            gateway.append(parse_usage_request(wire))
+    if case == "independent":
+        add("reviewer", 20_000, suffix="-external", price=900)
+    if case in {"steps", "late_message", "late_both"}:
+        add("executor", 100_000, "step_finish", ":part")
+    if case not in {"steps", "late_message"}:
+        assert reconcile_task_usage_from_magpie(store, task, usage_rows=gateway)["status"] == "reconciled"
+    if case in {"matching_price", "conflicting_price"}:
+        # Local observations can arrive after gateway reconciliation.
+        for role, amount in roles:
+            add(role, amount, price=10_000 if case == "matching_price" else 1000)
+    store._conn.execute(
+        "UPDATE task_usage_observations SET window_id=? WHERE task_id=? AND (? OR source_kind!='magpie_measured')",
+        (window.id, tid, case != "late"))
+    if case in {"late_local", "late_message", "late_both"}:
+        # The claim is already closed, so a late observation has no window.
+        for role, amount in roles:
+            add(role, amount)
+    if case == "another_epoch":
+        store._conn.execute(
+            "UPDATE task_usage_observations SET claim_epoch=2 WHERE task_id=? AND source_kind='magpie_measured'", (tid,))
+    raw = store.list_usage_observations(tid)
+    before = store._conn.total_changes
+    model = RunReadModel(store=store, control_store=control)
+    detail = model.run_detail(tid)
+    usage = detail["usage"]
+    assert usage == model.list_runs()["runs"][0]["usage"]
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert store.list_usage_observations(tid) == raw and store._conn.total_changes == before
+    assert store.usage_summary(tid)["total_token_units"] == sum(r.input_units + r.output_units for r in raw)
+    expected = 120_000 if case == "independent" else 100_000 if single else 60_000
+    assert delivery["measured_tokens"] == expected
+    if case in {"unmarked", "partial", "mismatch", "another_epoch", "conflicting_price"}:
+        assert usage["total_token_units"] is usage["cost_micro_units"] is None
+        assert detail["usage_evidence"]["state"] == "USAGE_UNRECONCILED"
+        sources = {item["source"]: item["usage"] for item in usage["unreconciled_sources"]}
+        assert sources["other"]["total_token_units"] == expected
+        assert sources["magpie_measured"]["total_token_units"] == sum(
+            r.input_units + r.output_units for r in raw) - expected
+        assert report["window"]["raw_token_units"] is delivery["total_tokens"] is delivery["cost_micro_units"] is None
+        assert report["window"]["measured_raw_token_units"] == expected
+        assert delivery["usage_coverage"] == "partial"
+    else:
+        assert usage["total_token_units"] == report["window"]["raw_token_units"] == delivery["total_tokens"] == expected
+        assert report["cost_per_accepted_delivery"]["avg_tokens_per_delivery"] == expected
+        assert {r["role"] for r in usage["per_role"]} == {r.role for r in raw if r.source_kind != "magpie_measured"}
+        if case == "matching_price":
+            assert usage["cost_micro_units"] == delivery["measured_cost_micro_units"] == 30_000
+            assert usage["cost_coverage"] == delivery["cost_coverage"] == "observed"
+        elif case not in {"steps", "late_message"}:
+            # Keep the positive gateway amount once without pricing missing roles as zero.
+            subtotal = len(gateway) * 10_000 + (900 if case == "independent" else 0)
+            assert usage["cost_micro_units"] == delivery["measured_cost_micro_units"] == subtotal
+            assert usage["cost_coverage"] == delivery["cost_coverage"] == "partial"
+            assert delivery["cost_micro_units"] is None
+            assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] is None
+
+
+@pytest.mark.parametrize("status,units", [("PARTIAL", 12), ("OBSERVED", 0)])
+def test_unfinished_or_contradictory_message_cannot_complete_a_known_step(tmp_path, status, units):
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+
+    store, control, window, _, tid = _completed_task_window(tmp_path)
+    for kind, key, state, amount in [("step_finish", "m:part", "OBSERVED", 12),
+                                      ("assistant_message", "m", status, units)]:
+        store.append_usage_observation(
+            tid, observation_id=key, execution_id="exec", role="executor", model_id="gpt-5", provider_id="openai",
+            source_kind=kind, source_id=key, status=state, input_units=amount, output_units=0,
+            reasoning_units=0, cache_read_units=0, cache_write_units=0)
+    store._conn.execute("UPDATE task_usage_observations SET window_id=? WHERE task_id=?", (window.id, tid))
+    usage = RunReadModel(store=store, control_store=control).run_detail(tid)["usage"]
+    assert usage["total_token_units"] == 12 and usage["status"] == "USAGE_UNKNOWN"
+    assert usage["unknown_observation_count"] == 1
+    assert store.usage_summary(tid)["total_token_units"] == 12 + units
+    report = build_report(control, store, window.id)
+    assert report["window"]["raw_token_units"] is None
+    assert report["window"]["measured_raw_token_units"] == 12
+
+
 def _legacy_delivery(store, task_id, *, label, value, status, detail):
     """Load a pre-intent receipt without using the generic writer."""
     # These positive report fixtures represent full historical receipts.

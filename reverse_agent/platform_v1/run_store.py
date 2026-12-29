@@ -1649,36 +1649,84 @@ class TaskStore(TaskStoreDurableMixin):
             ).fetchall()
             return tuple(self._row_to_usage_observation(row) for row in rows)
 
+    def select_report_usage(
+        self, observations: Sequence[UsageObservation],
+    ) -> tuple[tuple[UsageObservation, ...], set[str], int]:
+        """Select report rows, unresolved IDs and positive gateway fees absent from role rows."""
+        groups: dict[str, list[UsageObservation]] = {}
+        for row in observations:
+            groups.setdefault(row.execution_id, []).append(row)
+        excluded: set[str] = set()
+        unresolved: set[str] = set()
+        gateway_fees = 0
+        for group in groups.values():
+            local = [r for r in group if r.source_kind in {"assistant_message", "step_finish"}]
+            if {r.source_kind for r in local} == {"assistant_message", "step_finish"}:
+                from .usage_ledger import accounting_rows
+
+                # Parts and the whole message can arrive in separate writes.
+                selected = accounting_rows(self, [vars(r) for r in local], {})
+                kept = {r["id"] for r in selected}
+                excluded.update(r.id for r in local if r.id not in kept)
+                local = [r for r in local if r.id in kept]
+                # When both survived, the message was incomplete or its zero
+                # contradicted a positive step. Count only the step subtotal.
+                parts = {(r.role, r.source_id.rpartition(":")[0]) for r in local
+                         if r.source_kind == "step_finish" and r.status != "UNKNOWN"}
+                unresolved.update(r.id for r in local if r.source_kind == "assistant_message"
+                                  and (r.role, r.source_id) in parts)
+            gateways = [r for r in group if r.role == "executor" and r.source_kind == "magpie_measured"]
+            if not gateways:
+                continue
+            native = [r for r in group if r.role == "executor" and r.source_kind == "native_summary"]
+            if native:
+                # A reused native session does not identify the request.
+                unresolved.update(r.id for r in [*native, *gateways])
+                continue
+            if not local:
+                continue
+            from .real_settlement import gateway_receipt_roles
+
+            gateway = gateways[0]
+            roles = gateway_receipt_roles(self, vars(gateway), [vars(r) for r in local]) if len(gateways) == 1 else set()
+            covered = [r for r in local if r.role in roles]
+            if roles == {"executor"} and not covered and all(r.role == "reviewer" for r in local):
+                continue  # Only an independent review is beside the executor receipt.
+            counters = ("input_units", "output_units", "reasoning_units", "cache_read_units", "cache_write_units")
+            claims = {(r.window_id, r.claim_epoch) for r in [gateway, *covered] if r.window_id}
+            prices = [r.cost_micro_units for r in covered if r.cost_micro_units is not None]
+            price_conflict = (bool(prices) and gateway.cost_micro_units is not None
+                              and sum(prices) != gateway.cost_micro_units)
+            if (covered and roles == {r.role for r in covered}
+                    and all(r.role in roles or (roles == {"executor"} and r.role == "reviewer") for r in local)
+                    and len(claims) <= 1 and not price_conflict
+                    and all(r.status == "OBSERVED" and r.id not in unresolved for r in [gateway, *covered])
+                    and all(sum(getattr(r, k) for r in covered) == getattr(gateway, k) for k in counters)):
+                # Retain the role breakdown. A gateway price is not a per-role cash receipt.
+                excluded.add(gateway.id)
+                if not prices and gateway.cost_micro_units is not None and gateway.cost_micro_units > 0:
+                    gateway_fees += gateway.cost_micro_units
+            else:
+                unresolved.update(r.id for r in gateways)
+        return tuple(r for r in observations if r.id not in excluded), unresolved, gateway_fees
+
     def usage_summary(self, task_id: str, *, separate_overlapping_sources: bool = False) -> dict[str, Any]:
-        observations = self.list_usage_observations(task_id)
         if separate_overlapping_sources:
-            # An execution ID names a run, not a provider request. A gateway
-            # aggregate may include requests from a reused native session.
-            # Retain both observations without asserting an additive total.
-            native = {
-                o.execution_id for o in observations
-                if o.source_kind == "native_summary" and o.role == "executor"
-            }
-            gateway = {
-                o.execution_id for o in observations
-                if o.source_kind == "magpie_measured" and o.role == "executor"
-            }
-            overlap = native & gateway
-            if overlap:
+            with self._lock:
+                observations, unresolved, gateway_fees = self.select_report_usage(self.list_usage_observations(task_id))
+            masked = frozenset(o.id for o in observations if o.id in unresolved and o.source_kind == "assistant_message")
+            if unresolved - masked:
                 groups: dict[str, list[UsageObservation]] = {
                     "native_summary": [], "magpie_measured": [], "other": [],
                 }
                 for o in observations:
-                    source = (
-                        o.source_kind if o.execution_id in overlap and o.role == "executor"
-                        and o.source_kind in {"native_summary", "magpie_measured"} else "other"
-                    )
+                    source = o.source_kind if o.id in unresolved and o.id not in masked else "other"
                     groups[source].append(o)
                 sources = []
                 for source, rows in groups.items():
                     if not rows:
                         continue
-                    breakdown = self._summarize_usage_observations(rows)
+                    breakdown = self._summarize_usage_observations(rows, masked, gateway_fees if source == "other" else 0)
                     # Top-level provenance is an existing wire field. Source
                     # breakdowns need only quantities and roles, not more IDs.
                     breakdown.pop("provenance_ids")
@@ -1701,10 +1749,13 @@ class TaskStore(TaskStoreDurableMixin):
                     "per_role": [],
                     "unreconciled_sources": sources,
                 }
-        return self._summarize_usage_observations(observations)
+            return self._summarize_usage_observations(observations, masked, gateway_fees)
+        return self._summarize_usage_observations(self.list_usage_observations(task_id))
 
     @staticmethod
-    def _summarize_usage_observations(observations: Sequence[UsageObservation]) -> dict[str, Any]:
+    def _summarize_usage_observations(
+        observations: Sequence[UsageObservation], masked: frozenset[str] = frozenset(), gateway_fees: int = 0,
+    ) -> dict[str, Any]:
         totals = {
             "input_units": 0,
             "output_units": 0,
@@ -1729,10 +1780,10 @@ class TaskStore(TaskStoreDurableMixin):
             )
             role_totals["observation_count"] += 1
             role_totals["provenance_ids"].append(observation.id)
-            if observation.status != "OBSERVED":
+            if observation.status != "OBSERVED" or observation.id in masked:
                 unknown += 1
                 role_totals["unknown_observation_count"] += 1
-                if observation.status == "UNKNOWN":
+                if observation.status == "UNKNOWN" or observation.id in masked:
                     continue
             # Proxy zero on token traffic is not confirmed cash. Missing
             # counters must not be promoted to measured zero either.
@@ -1749,9 +1800,11 @@ class TaskStore(TaskStoreDurableMixin):
                 value = int(getattr(observation, key) or 0)
                 totals[key] += value
                 role_totals[key] += value
+        totals["cost_micro_units"] += gateway_fees
         return {
             "status": "USAGE_UNKNOWN" if unknown or not observations else "OBSERVED",
             "cost_coverage": (
+                "partial" if gateway_fees else
                 "unknown" if not known_costs else
                 "observed" if not unknown and known_costs == len(observations) else
                 "partial"
