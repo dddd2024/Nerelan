@@ -2,14 +2,15 @@
 
 更新于 2026-12-29。遵守[工作规则](AGENTS.md)和[产品目标](PRODUCT.md)。本页记录进度，不授予执行权限。
 
-先用 `git status -sb` 和 `git log -1 --oneline` 核对当前版本，再看[远端主线](https://github.com/dddd2024/Nerelan/tree/main)。保留旧分支和未提交的工作。下文不能用于推断生产版本。
+用 `git status -sb`、`git log -1 --oneline` 核对[主线](https://github.com/dddd2024/Nerelan/tree/main)。保留分支及改动，生产版本另查。
 
 ## Windows 日常使用
 
 - 已支持[单次执行](https://github.com/dddd2024/Nerelan/pull/2130)、[中断留稿](https://github.com/dddd2024/Nerelan/pull/2135)、[离线试用](https://github.com/dddd2024/Nerelan/pull/2138)和[原生续做](https://github.com/dddd2024/Nerelan/pull/2143)。单看 `COMPLETED` 不足以验收。
 - [交付、退出及重开](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)和[隔离副本升级回滚](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8094471465)已验证。见[执行中重开](https://github.com/dddd2024/Nerelan/pull/2206)与[升级处理](https://github.com/dddd2024/Nerelan/pull/2197)。保留生产入口，待用户亲自试用。
 - [12 月 26 日文稿配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096971597)双方最终各 0/2，Windows 保存问题已由 [#2210](https://github.com/dddd2024/Nerelan/pull/2210) 修复。保留失败，不重发旧任务。
-- [Windows 历史任务回放](https://github.com/dddd2024/Nerelan/pull/2227)已核对 GitHub 差异页。本次功能检查失败会展开，旧测试不证明当前 PR 通过。
+- [任务回放](https://github.com/dddd2024/Nerelan/pull/2227)已核对 GitHub 差异页，展开本次失败，旧测试不证明当前 PR 通过。
+- [手动归档](https://github.com/dddd2024/Nerelan/pull/2230)跳过 NTFS 联接。未启用自动归档。
 
 ## 同质量开销
 
