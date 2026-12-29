@@ -20,6 +20,7 @@ _SUCCESS_STATES = frozenset({"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "CO
 class _ReportUsage(NamedTuple):
     delivery_rows: list[dict[str, Any]]
     window_rows: list[dict[str, Any]]
+    cost_rows: list[dict[str, Any]]
     partial_fees: int
 
 
@@ -448,24 +449,40 @@ def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, An
 
 def _report_usage_rows(task_store: TaskStore, task_id: str, window_id: str) -> _ReportUsage:
     """A late total may replace an earlier receipt only within the same reporting scope."""
+    from .usage_ledger import prefer_bound_role_subtotal
+
     def project(rows, unresolved, disputed):
         return [{"window_id": r.window_id, "status": "UNRECONCILED"} if r.id in unresolved
                 else dict(vars(r), cost_micro_units=None) if r.id in disputed else vars(r) for r in rows]
+
+    def token_rows(rows, unresolved):
+        # Do not substitute a gateway price for the original cost evidence.
+        unresolved = set(unresolved)
+        for gateway in rows:
+            if gateway.source_kind != "magpie_measured" or gateway.id not in unresolved:
+                continue
+            local = [r for r in rows if r.execution_id == gateway.execution_id and r.id != gateway.id]
+            if (not any(r.id in unresolved for r in local)
+                    and prefer_bound_role_subtotal(task_store, vars(gateway), [vars(r) for r in local])):
+                unresolved.remove(gateway.id)
+                unresolved.update(r.id for r in local)
+        return project(rows, unresolved, set())
 
     with task_store._lock:
         raw = task_store.list_usage_observations(task_id)
         selection = task_store.select_report_usage(raw)
         unresolved = selection.unresolved
-        delivery = project(selection.rows, unresolved, selection.disputed_prices)
+        costs = project(selection.rows, unresolved, selection.disputed_prices)
+        delivery = token_rows(selection.rows, unresolved) if unresolved else costs
         scoped = [r for r in raw if r.window_id == window_id]
         if len(scoped) == len(raw):
-            return _ReportUsage(delivery, delivery, selection.partial_fees)
+            return _ReportUsage(delivery, delivery, costs, selection.partial_fees)
         # Preserve global conflicts, including an unbound gateway receipt
         # discovered after claim close. Deduplicate the remaining rows locally.
         window = task_store.select_report_usage([r for r in scoped if r.id not in unresolved])
         markers = [r for r in scoped if r.id in unresolved]
-        projected = project([*window.rows, *markers], unresolved | window.unresolved, window.disputed_prices)
-        return _ReportUsage(delivery, projected, selection.partial_fees)
+        projected = token_rows([*window.rows, *markers], unresolved | window.unresolved)
+        return _ReportUsage(delivery, projected, costs, selection.partial_fees)
 
 
 def _accepted_delivery_costs(
@@ -633,10 +650,10 @@ def _accepted_delivery_costs(
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            eligible_cash = [reported_usage_cost(row) for row in obs_rows]
+            eligible_cash = [reported_usage_cost(row) for row in usage.cost_rows]
             measured_cash = [cost for cost in eligible_cash if cost is not None]
-            if not partial_fees and len(measured_cash) == len(obs_rows) and all(
-                    row["status"] == "OBSERVED" for row in obs_rows):
+            if not partial_fees and len(measured_cash) == len(usage.cost_rows) and all(
+                    row["status"] == "OBSERVED" for row in usage.cost_rows):
                 observed_cost_tasks += 1
             elif measured_cash or partial_fees:
                 partial_cost_tasks += 1

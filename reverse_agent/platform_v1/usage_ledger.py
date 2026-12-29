@@ -161,6 +161,31 @@ def _positive_completion(row: Any, meta: Mapping[str, Any]) -> bool:
         "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens"))
 
 
+def prefer_bound_role_subtotal(store: Any, gateway: Any, local: list[Any]) -> bool:
+    """Use one compatible, bound gateway reading when local OpenCode telemetry is incomplete."""
+    from .real_settlement import gateway_receipt_roles
+
+    local_roles = {r["role"] for r in local}
+    if (not local_roles or not local_roles <= {"planner", "coder", "reviewer"}
+            or gateway["status"] != "OBSERVED"
+            or any(r["source_kind"] not in {"assistant_message", "step_finish", "cleanup_unconfirmed"} for r in local)):
+        return False
+    # A partial reading cannot certify a price, but its known counters still
+    # constrain the subtotal. Never lower a measured amount to fit a receipt.
+    larger = False
+    for k in _UNIT_FIELDS.values():
+        known = sum(_int(r[k]) or 0 for r in local)
+        if _int(gateway[k]) is None or known > gateway[k]:
+            return False
+        larger |= known < gateway[k]
+    if not larger and all(r["status"] == "OBSERVED" for r in local):
+        return False
+    if not any(gateway[k] for k in _UNIT_FIELDS.values()):
+        return False
+    roles = gateway_receipt_roles(store, gateway, local, require_subtotal_proof=True)
+    return local_roles <= roles <= {"planner", "coder", "reviewer"}
+
+
 def _separate_task_aggregates(store: Any, rows: list[Any]) -> list[Any]:
     """A single executor-labelled gateway row can cover several OpenCode roles."""
     from .real_settlement import gateway_receipt_roles
@@ -180,29 +205,8 @@ def _separate_task_aggregates(store: Any, rows: list[Any]) -> list[Any]:
         if roles == {"executor"} and all(r["role"] in {"executor", "reviewer"} for r in local):
             result.extend(group)  # The separately observed reviewer is outside the bound requests.
             continue
-        local_roles = {r["role"] for r in local}
-        eligible_local = [r for r in local if _has_task_subtotal(r)]
-        # A bound sequential gateway subtotal is still observed when role
-        # telemetry is incomplete. Only compare the same OpenCode counters;
-        # do not infer coverage from a role label or override contradictions.
-        bound_incomplete = (
-            bool(roles) and roles <= {"planner", "coder", "reviewer"}
-            and local_roles <= roles
-            and all(r["source_kind"] in {"assistant_message", "step_finish", "cleanup_unconfirmed"} for r in local)
-            and (local_roles != roles or any(
-                r["status"] != "OBSERVED" or any(_int(r[k]) is None for k in _UNIT_FIELDS.values())
-                for r in local
-            ))
-            and all(
-                _int(gateway[k]) is not None
-                and sum((_int(r[k]) or 0) for r in eligible_local) <= gateway[k]
-                and all((_int(r[k]) or 0) <= gateway[k] for r in local)
-                for k in _UNIT_FIELDS.values()
-            )
-            and gateway_receipt_roles(store, gateway, local, require_unique_role_sessions=True) == roles
-        )
         if (len(gateways) == 1 and _has_task_subtotal(gateway) and any(gateway[k] for k in _UNIT_FIELDS.values())
-                and (bound_incomplete or not any(
+                and (prefer_bound_role_subtotal(store, gateway, local) or not any(
                     r["role"] != "reviewer" and _has_task_subtotal(r) for r in local))):
             # Preserve the known gateway quantity once; incomplete local
             # attribution still prevents a complete list-price or credit claim.
