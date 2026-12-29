@@ -1,7 +1,7 @@
 import { createElement } from "react";
-import { render, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { renderWithProviders } from "./test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationPanel } from "@/components/conversation-panel";
 import { riskTierStyle } from "@/lib/format";
@@ -176,13 +176,7 @@ describe("Task governance truth", () => {
 
   it("omits absent issue metadata from rendering and search", async () => {
     const user = userEvent.setup();
-    render(
-      createElement(
-        MemoryRouter,
-        null,
-        createElement(ConversationPanel, { open: true, onClose: () => {} }),
-      ),
-    );
+    renderWithProviders(createElement(ConversationPanel, { open: true, onClose: () => {} }));
 
     const panel = screen.getByTestId("conversation-panel");
     expect(panel).not.toHaveTextContent("#0");

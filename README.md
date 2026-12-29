@@ -49,9 +49,9 @@ The host reuses native coding agents, Git worktrees and a single SQLite TaskStor
 
 ### Local services and storage
 
-On Windows, run `.\create_desktop_shortcut.ps1` once to put a **Nerelan** icon on the desktop. Double-clicking it starts the stack with no console window, shows a small "starting" window, and opens the Nerelan client. Double-clicking again reopens a closed client. On the first launch of a checkout without `frontend/node_modules`, the desktop launcher installs the locked frontend dependencies once (`npm ci`); a stale runtime record from an old launcher version with no live processes is set aside automatically. Launcher output goes to `%LOCALAPPDATA%\Nerelan\launcher.log`, and a failure shows a message box that points to it.
+On Windows, run `.\create_desktop_shortcut.ps1` once to put a **Nerelan** icon on the desktop. Double-clicking it starts the stack with no console window, shows a small "starting" window, and opens the Nerelan client. Double-clicking again reuses a healthy matching stack and reopens a closed client. If reuse or reopening fails, the shortcut reports the problem and leaves existing services running. Check task progress before retrying any work. If a restart is necessary, first confirm that work has stopped, then use `dev-down.ps1` in the original launcher checkout and restart with the original options. On the first launch of a checkout without `frontend/node_modules`, the desktop launcher installs the locked frontend dependencies once (`npm ci`); a stale runtime record from an old launcher version with no live processes is set aside automatically. Launcher output goes to `%LOCALAPPDATA%\Nerelan\launcher.log`, and a failure shows a message box that points to it.
 
-For compatibility, you can also double-click `launch_nerelan.bat`. The launcher starts loopback-only services. The frontend is served at `http://127.0.0.1:4173`; use the launcher's authenticated client to control tasks:
+The compatibility script `launch_nerelan.bat` and direct `dev-up.ps1` remain troubleshooting entry points that may repair a running stack by stopping its verified owned processes; use them for recovery only when it is safe to restart. The launcher starts loopback-only services. The frontend is served at `http://127.0.0.1:4173`; use the launcher's authenticated client to control tasks:
 
 ```text
 Frontend       127.0.0.1:4173

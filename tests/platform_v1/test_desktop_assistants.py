@@ -77,6 +77,22 @@ def test_claude_login_then_logout_refreshes_only_claude(setup):
     }
 
 
+def test_codex_selection_allows_one_slow_account_and_catalog_read(setup, monkeypatch):
+    service, store, probes = setup
+    reads = []
+
+    def catalog(*, timeout, prefer_default):
+        reads.append((timeout, prefer_default))
+        # Windows account/read returned after 11 s, then model/list at 16–17 s.
+        return ["offered"] if timeout > 17 else None
+
+    monkeypatch.setattr(desktop, "list_chatgpt_models", catalog)
+    assert service.use("codex")["model_id"] == "offered"
+    assert len(probes) == len(reads) == 1
+    assert reads[0][0] <= 30 and reads[0][1] is True
+    assert len(store.list_bindings_public()) == 1
+
+
 def test_discovery_never_guesses_a_model_or_uses_stale_membership(setup, monkeypatch):
     service, store, _ = setup
     monkeypatch.setattr(desktop, "list_chatgpt_models", lambda **_: [])

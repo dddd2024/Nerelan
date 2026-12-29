@@ -1,4 +1,5 @@
 import { test, expect, open, settle } from "./fixtures";
+import type { Locator } from "@playwright/test";
 
 test("settings hub opens independent sections without mixing their controls", async ({ appPage }) => {
   await open(appPage, "/settings");
@@ -66,16 +67,23 @@ test("settings hub opens independent sections without mixing their controls", as
 test("keyboard checks account quota separately from model binding readiness", async ({ appPage, isMobile }) => {
   test.skip(isMobile, "Desktop account handoff");
   await open(appPage, "/settings");
+  async function tabTo(target: Locator) {
+    await expect(target).toBeVisible();
+    for (let i = 0; i < 45 && !(await target.evaluate((el) => el === document.activeElement)); i++) {
+      await appPage.keyboard.press("Tab");
+    }
+    await expect(target).toBeFocused();
+    expect(await target.evaluate((el) => el.matches(":focus-visible"))).toBe(true);
+  }
   const models = appPage.getByRole("link", { name: /模型与路由/ });
-  await models.focus();
-  await expect(models).toBeFocused();
+  await tabTo(models);
   await appPage.keyboard.press("Enter");
   await expect(appPage).toHaveURL(/\/settings\/models$/);
   const note = appPage.getByTestId("settings-section-note");
   await expect(note).toContainText("绑定就绪不代表当前账户有额度");
+  await expect(note).toContainText("具体任务仍需通过派发检查");
   const accounts = note.getByRole("link", { name: "查看账户额度" });
-  await accounts.focus();
-  await expect(accounts).toBeFocused();
+  await tabTo(accounts);
   await appPage.keyboard.press("Enter");
   await expect(appPage).toHaveURL(/\/accounts$/);
   await expect(appPage.getByText("健康筛查通过")).toBeVisible();

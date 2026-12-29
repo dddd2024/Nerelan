@@ -34,6 +34,7 @@ describe("Accounts page", () => {
     expect(summary).toHaveTextContent("6 / 11");
     expect(summary.parentElement).toHaveTextContent("健康筛查通过");
     expect(summary.parentElement).not.toHaveTextContent("可派发账户");
+    expect(screen.getByText(/健康与冷却筛查/)).toHaveTextContent("具体任务仍需通过派发检查");
     expect(screen.getByText("2 个冷却中")).toBeInTheDocument();
     expect(screen.getByTestId("pool-best-headroom")).toHaveTextContent("100%");
     expect(screen.getByText("数据来自 Magpie")).toBeInTheDocument();

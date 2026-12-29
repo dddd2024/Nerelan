@@ -1,5 +1,5 @@
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, Settings } from "lucide-react";
 import { Link } from "react-router";
 import { ConnectionBindingEditor, executorManagedAuth, externalSessionStatusLabel } from "@/components/connection-binding-editor";
@@ -35,6 +35,7 @@ import { ExecutorStatusPanel } from "@/components/executor-status-panel";
 import { usePlatformStatus } from "@/hooks/use-platform";
 
 type EditorView = "connection" | "binding";
+const SAVED = { connection: "连接已保存", binding: "绑定已保存" };
 
 /* "all" is the legacy single page kept for direct embedding and its tests.
    The routed subpages narrow it: resources own connections and accounts,
@@ -147,10 +148,11 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
     [bindings, selectedBindId],
   );
 
+  // Both saves refresh the list and reselect the saved item before the editor is ready.
+  const saving = connectionsMutation.isPending || bindingsMutation.isPending;
   const busy =
-    connectionsMutation.isPending ||
+    saving ||
     deleteConnMutation.isPending ||
-    bindingsMutation.isPending ||
     deleteBindingMutation.isPending ||
     testConnectionMutation.isPending;
 
@@ -185,7 +187,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
       setCreating(false);
       setSelectedConnId(saved.connectionId);
       setConnProbeResult(null);
-      setStatus("连接已保存");
+      setStatus(SAVED.connection);
     } catch (cause) {
       setError(errorMessage(cause));
       throw cause;
@@ -206,6 +208,10 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
       setError(errorMessage(cause));
     }
   }
+
+  const handlePickedModelCleared = useCallback(() => {
+    setStatus(current => current === SAVED.binding ? null : current);
+  }, []);
 
   async function handleConnectionModelsFetch(connectionId: string) {
     return listConnectionModelsMutation.mutateAsync(connectionId);
@@ -309,7 +315,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
       const saved = await bindingsMutation.mutateAsync(input);
       setCreating(false);
       setSelectedBindId(saved.bindingId);
-      setStatus("绑定已保存");
+      setStatus(SAVED.binding);
     } catch (cause) {
       setError(errorMessage(cause));
     }
@@ -389,7 +395,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
               不写入浏览器存储。
             </p>
           </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
+          <fieldset disabled={saving} className="flex min-w-0 shrink-0 flex-wrap gap-2">
             {showLegacyEditor && lockedView !== "binding" ? <button
               type="button"
               onClick={() => switchView("connection")}
@@ -418,7 +424,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
               <Plus className="h-4 w-4" aria-hidden="true" />
               新建绑定
             </button> : null}
-          </div>
+          </fieldset>
         </header>
 
         <p
@@ -469,9 +475,13 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
         {!embedded && (section === "resources" || section === "models") ? <ExecutorStatusPanel /> : null}
 
         {showLegacyEditor ? (
-        <div
+        <fieldset
+          disabled={saving}
+          onChange={(event) => {
+            if (status === SAVED[view] && event.target instanceof HTMLElement && event.target.closest("form")) setStatus(null);
+          }}
           data-testid="settings-model-access-layout"
-          className="grid min-h-0 grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]"
+          className="grid min-h-0 min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]"
         >
           <aside
             data-testid="settings-model-access-index"
@@ -607,6 +617,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             busy={editorBusy}
             onConnectionSave={handleConnectionSave}
             onBindingSave={handleBindingSave}
+            onPickedModelCleared={handlePickedModelCleared}
             onConnectionDelete={handleConnectionDelete}
             onBindingDelete={handleBindingDelete}
             onConnectionTest={handleConnectionTest}
@@ -622,7 +633,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             onAccountAuthCancel={handleAccountAuthCancel}
             onAccountAuthLogout={handleAccountAuthLogout}
           />
-        </div>
+        </fieldset>
         ) : null}
         {section === "resources" || section === "advanced" ? (
           <SettingsMigrationStatus

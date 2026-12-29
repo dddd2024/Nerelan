@@ -66,9 +66,15 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   const currentExecution = appPage.getByTestId("current-execution-section");
   await expect(currentExecution.getByTestId("thread-assistant-message").first()).toBeVisible({ timeout: 12_000 });
 
-  // The goal's side panel (wide screens) links to its runs; narrow screens use the shell.
+  // On wide screens, expand the goal's step details to reach its runs; narrow screens use the shell.
   if (await appPage.evaluate(() => window.innerWidth >= 1024)) {
-    await currentExecution.getByTestId("goal-panel").getByRole("link", { name: "查看运行记录" }).click();
+    const details = currentExecution.getByTestId("goal-panel-disclosure");
+    await expect(details).toHaveJSProperty("open", false);
+    await details.locator("summary").click();
+    await expect(details).toHaveJSProperty("open", true);
+    const runsLink = details.getByTestId("goal-panel").getByRole("link", { name: "查看运行记录" });
+    await expect(runsLink).toBeVisible();
+    await runsLink.click();
     await settle(appPage);
   } else {
     await navigateFromShell(appPage, "运行记录");

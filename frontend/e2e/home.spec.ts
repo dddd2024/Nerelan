@@ -27,7 +27,9 @@ test.describe("home workspace", () => {
     await expect(appPage.getByTestId("goal-composer-section")).toHaveCount(0);
     await expect(appPage.getByLabel("描述最终目标")).toHaveCount(0);
     await expect(appPage.getByTestId("autonomy-status")).toContainText(/本次运行(还剩约|即将到期).*\/12 个任务/);
-    await expect(appPage.getByTestId("coordinator-status")).toContainText("可以接收任务");
+    await expect(appPage.getByTestId("coordinator-status")).toContainText("自动执行服务在线");
+    // A connected coordinator is not itself proof of task admission.
+    await expect(appPage.getByTestId("coordinator-status")).not.toContainText("可以接收任务");
     await expect(appPage.getByText(/能力$/)).toHaveCount(0);
     if (await appPage.evaluate(() => window.innerWidth > 500)) {
       await expect(appPage.getByTestId("new-goal-button")).toBeVisible();

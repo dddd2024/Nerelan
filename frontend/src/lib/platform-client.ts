@@ -609,6 +609,8 @@ export interface PlatformRunActivityEvent {
   type?: string;
   /** "text" when a live progress event is the agent speaking. */
   progress_kind?: string;
+  /** A validated historical OpenCode Server observation, not tool or attempt success. */
+  tool_phase?: "REQUESTED" | "START_REPORTED" | "TERMINAL_REPORTED";
   status?: string;
   stage?: PlatformRunStage;
   agent_id?: string;
@@ -732,6 +734,11 @@ const API_BASE = import.meta.env.VITE_TASK_API_BASE ?? "http://127.0.0.1:8766";
 function isMock() {
   if (import.meta.env.MODE === "mock") return true;
   return import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP;
+}
+
+// Only the mock client simulates starting a fixture Goal. HTTP windows admit model executors.
+export function isPlanOnlyFixture(kind: PlatformGoal["executor_kind"]): boolean {
+  return kind === "deterministic_fixture" && !isMock();
 }
 
 const now = new Date();
@@ -1527,6 +1534,16 @@ function mockGoalTimeline(goalId: string): PlatformGoalTimeline {
 export async function fetchGoal(goalId: string, signal?: AbortSignal): Promise<PlatformGoal> {
   if (isMock()) return mockGoals.find((goal) => goal.id === goalId) ?? mockGoal;
   return request<PlatformGoal>(`/api/goals/${encodeURIComponent(goalId)}`, { signal });
+}
+
+/** Execution snapshot for the polled Home thread; never includes a quota forecast. */
+export async function fetchGoalSnapshot(goalId: string, signal?: AbortSignal): Promise<PlatformGoal & { quota_fit: null }> {
+  if (isMock()) {
+    const goal = mockGoals.find((item) => item.id === goalId);
+    if (!goal) throw new PlatformClientError(404, "goal not found", "not_found");
+    return { ...goal, quota_fit: null };
+  }
+  return request<PlatformGoal & { quota_fit: null }>(`/api/goals/${encodeURIComponent(goalId)}/snapshot`, { signal });
 }
 
 export function submitGoalRevision(goal: Pick<PlatformGoal, "id" | "revision">, action: "amend" | "plan", input: object) {

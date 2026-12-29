@@ -34,6 +34,19 @@ beforeEach(() => {
 });
 
 describe("start card", () => {
+  it("keeps an existing fixture plan reviewable without offering a real window", () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+    try {
+      const card = vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+      renderWithProviders(<StartCard goal={{ ...GOAL, executor_kind: "deterministic_fixture" }} />);
+      expect(screen.getByText(/无模型演练.*不能启动/)).toBeVisible();
+      expect(screen.queryByTestId("start-button")).not.toBeInTheDocument();
+      expect(card).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("identifies a registered local project without promising a GitHub merge", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);

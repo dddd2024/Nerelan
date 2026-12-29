@@ -5,13 +5,16 @@ test("keeps mock Goal completion unverified and opens its exact Run evidence", a
   await settle(appPage);
   const turn = appPage.locator('[data-testid="thread-assistant-message"][data-message-id="task-demo-1"]');
   await expect(turn.getByTestId("thread-attempt-header")).toContainText("完成");
-  // The side panel with each step's checks and publication shows on wide screens only.
-  if (await appPage.evaluate(() => window.innerWidth >= 1024)) {
-    const step = appPage.getByTestId("goal-panel-step-T001");
-    await expect(step).toContainText("尚未完成测试");
-    // With no publication yet the panel says nothing about it rather than "none yet".
-    await expect(step).not.toContainText("Draft PR");
-  }
+  // Reveal the step's checks and publication through the details summary.
+  const details = appPage.getByTestId("goal-panel-disclosure");
+  await expect(details).toHaveJSProperty("open", false);
+  await details.locator("summary").click();
+  await expect(details).toHaveJSProperty("open", true);
+  const step = details.getByTestId("goal-panel-step-T001");
+  await expect(step).toBeVisible();
+  await expect(step).toContainText("尚未完成测试");
+  // With no publication yet the panel says nothing about it rather than "none yet".
+  await expect(step).not.toContainText("Draft PR");
   await open(appPage, "/runs?task=task-demo-1");
   await settle(appPage);
   const selected = appPage.getByRole("region", { name: "选中运行" });

@@ -46,9 +46,9 @@ function untilLabel(epochSeconds: number | null | undefined, now: number) {
 
 function Stat({ label, value, hint, testId }: { label: string; value: string; hint?: string; testId: string }) {
   return (
-    <div className="min-w-0 rounded-lg border border-ra-border bg-ra-light px-3.5 py-3">
+    <div className="min-w-0 border-l border-ra-border px-4 py-3">
       <p className="text-xs text-ra-text-tertiary">{label}</p>
-      <p data-testid={testId} className="mt-1 text-xl font-medium tabular-nums text-ra-text">{value}</p>
+      <p data-testid={testId} className="mt-2 text-[28px] font-semibold leading-none tracking-tight tabular-nums text-ra-text">{value}</p>
       {hint ? <p className="mt-0.5 truncate text-xs text-ra-text-tertiary">{hint}</p> : null}
     </div>
   );
@@ -277,7 +277,7 @@ export function AccountsPage() {
 
         {pool ? (
           <>
-            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-y-2 rounded-lg border border-ra-border bg-ra-light py-2 lg:grid-cols-4">
               <Stat
                 testId="pool-dispatchable"
                 label="健康筛查通过"
@@ -301,6 +301,9 @@ export function AccountsPage() {
                 value={untilLabel(pool.summary?.earliest_capacity_at, now)}
               />
             </div>
+            <p className="text-xs text-ra-text-secondary">
+              账户计数仅反映健康与冷却筛查，具体任务仍需通过派发检查。
+            </p>
 
             {pool.codex_reset ? (
               <p data-testid="pool-codex-reset" className="rounded-lg border border-ra-border bg-ra-light px-3.5 py-2.5 text-sm text-ra-text">
@@ -348,8 +351,8 @@ export function AccountsPage() {
             </section>
 
             <section aria-label="账户列表" className="overflow-x-auto rounded-lg border border-ra-border custom-scrollbar">
-              <table className="w-full min-w-[640px] text-left text-[13px]">
-                <thead className="text-xs text-ra-text-tertiary">
+              <table className="w-full min-w-[640px] text-left text-[14px]">
+                <thead className="bg-ra-light text-xs text-ra-text-secondary">
                   <tr>
                     <th scope="col" className="px-3.5 py-2 font-normal">服务</th>
                     <th scope="col" className="px-3.5 py-2 font-normal">状态</th>

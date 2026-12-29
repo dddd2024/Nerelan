@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { Route, Routes } from "react-router";
 import { renderWithProviders } from "./test-utils";
 import { SettingsPage } from "@/routes/settings";
+import { AccountsPage } from "@/routes/accounts";
+import * as platform from "@/lib/platform-client";
 import { normalizeResourceOverview } from "@/lib/resources";
 import { SettingsHubPage, SettingsAppearancePage, SettingsUsagePage } from "@/routes/settings-sections";
 import { getDefaultModelControlClient, resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
@@ -19,10 +21,25 @@ describe("modular settings navigation", () => {
     expect(screen.getByRole("link", { name: /用量与额度/ })).toHaveAttribute("href", "/settings/usage");
     expect(screen.getByRole("link", { name: /Agent 与执行/ })).toHaveAttribute("href", "/settings/agents");
     expect(screen.getByRole("link", { name: /外观/ })).toHaveAttribute("href", "/settings/appearance");
-    expect(screen.getByRole("link", { name: /模型与路由/ })).toHaveAttribute("href", "/settings/models");
+    const models = screen.getByRole("link", { name: /模型与路由/ });
+    expect(models).toHaveAttribute("href", "/settings/models");
+    expect(models).toHaveTextContent("模型绑定是否就绪");
+    expect(models).not.toHaveTextContent("主机可派发的模型");
     expect(screen.getByRole("link", { name: /高级配置/ })).toHaveAttribute("href", "/settings/advanced");
     expect(screen.queryByTestId("settings-model-access-layout")).not.toBeInTheDocument();
     expect(screen.queryByTestId("theme-selector")).not.toBeInTheDocument();
+  });
+
+  it("does not describe the configured model list as available on desktop", async () => {
+    const status = await platform.fetchPlatformStatus();
+    vi.spyOn(platform, "fetchPlatformStatus").mockResolvedValue({
+      ...status, desktop_assistants: { codex: "managed_login_ready" },
+    });
+    renderWithProviders(<SettingsHubPage />);
+    const models = await screen.findByRole("link", { name: /已配置模型/ });
+    expect(models).toHaveAttribute("href", "/settings/models");
+    expect(models).toHaveTextContent("模型绑定状态");
+    expect(screen.queryByRole("link", { name: /可用模型/ })).not.toBeInTheDocument();
   });
 
   it("opens appearance alone and provides a return path", async () => {
@@ -102,9 +119,29 @@ describe("modular settings navigation", () => {
     expect(screen.queryByRole("button", { name: /新建绑定/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Magpie" })).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-section-note")).toHaveTextContent("以运行记录为准");
+    expect(screen.getByTestId("settings-section-note")).toHaveTextContent("绑定就绪不代表当前账户有额度");
+    expect(screen.getByTestId("settings-section-note")).toHaveTextContent("具体任务仍需通过派发检查");
     expect(screen.getByRole("link", { name: "查看账户额度" })).toHaveAttribute("href", "/accounts");
     expect(screen.getByTestId("settings-page")).not.toHaveTextContent("主机当前可以派发的模型");
     expect(screen.getByRole("link", { name: "高级：编辑绑定" })).toHaveAttribute("href", "/settings/advanced");
+  });
+
+  it("opens observed quota and health by keyboard from the model settings", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<Routes>
+      <Route path="/settings/models" element={<SettingsPage section="models" />} />
+      <Route path="/accounts" element={<AccountsPage />} />
+    </Routes>, { initialEntries: ["/settings/models"] });
+    const accounts = screen.getByRole("link", { name: "查看账户额度" });
+    expect(accounts).toHaveAttribute("href", "/accounts");
+    accounts.focus();
+    expect(accounts).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByTestId("pool-dispatchable")).toBeVisible();
+    expect(screen.getByTestId("pool-account-codex")).toHaveTextContent("暂停派发");
+    const stale = screen.getByTestId("pool-account-openrouter");
+    expect(stale).toHaveTextContent("未知");
+    expect(stale).not.toHaveTextContent("0%");
   });
 
   it("advanced page keeps every legacy connection and binding entry reachable", async () => {

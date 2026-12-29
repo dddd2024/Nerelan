@@ -2,12 +2,22 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchFilePreview } from "@/lib/task-client";
 import { FilePlus, FileEdit, FileMinus, FileOutput, ChevronDown } from "lucide-react";
-import type { ChangedFile } from "@/types";
+import type { ChangedFile, Task } from "@/types";
 import { cn } from "@/lib/cn";
 import { DiffViewer } from "@/components/diff-viewer";
 
+export interface ChangesView {
+  filter: string;
+  open: Record<string, boolean>;
+}
+
 interface ChangesPanelProps {
+  view?: ChangesView;
+  onViewChange?: (view: ChangesView) => void;
+  filesUrl?: string;
   changes: ChangedFile[];
+  draftCapture?: Task["draftCapture"];
+  previewUnavailable?: boolean;
   taskId?: string;
   version?: string;
 }
@@ -80,8 +90,14 @@ function FileChanges({ taskId, index, path, version }: {
   </div>;
 }
 
-export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
-  const [open, setOpen] = useState<Record<string, boolean>>({});
+export function ChangesPanel({ changes, taskId, version, draftCapture, previewUnavailable, view, onViewChange, filesUrl }: ChangesPanelProps) {
+  const [local, setLocal] = useState<ChangesView>({ filter: "", open: {} });
+  const { filter, open } = view ?? local;
+  const update = onViewChange ?? setLocal;
+  const term = filter.trim().toLowerCase();
+  // File preview uses the original server index, even when the list is filtered.
+  const visible = changes.map((file, index) => ({ file, index }))
+    .filter(({ file }) => !term || file.path.toLowerCase().includes(term));
 
   if (changes.length === 0) {
     return (
@@ -90,7 +106,10 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
         data-testid="changes-empty"
       >
         <FileOutput className="h-8 w-8 text-ra-text-tertiary" />
-        <p className="text-sm text-ra-text-secondary">暂无文件变更。</p>
+        <p className="text-sm text-ra-text-secondary">
+          {draftCapture === "captured_empty" ? "中断时快照未记录文件差异，工作尚未验收。"
+            : draftCapture ? "未采集到最终文件清单，无法确认是否有改动。" : "暂无文件变更。"}
+        </p>
       </div>
     );
   }
@@ -100,25 +119,43 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
 
   return (
     <div data-testid="changes-panel" className="space-y-2">
+      {draftCapture && <p className="text-sm text-ra-text-secondary">
+        {draftCapture === "captured_partial" ? "以下是中断时快照记录的改动，尚未验收。"
+          : "以下为历史记录，改动未经验证，文件清单可能不完整。部分文件可能无法预览。"}
+      </p>}
       <div className="flex items-center gap-3 text-xs text-ra-text-tertiary">
-        <span>{changes.length} 个文件</span>
-        <span className="text-ra-status-success">+{totalAdd}</span>
-        <span className="text-ra-status-error">-{totalDel}</span>
+        <span aria-live="polite">{term && visible.length + " / "}{changes.length} 个文件</span>
+        {!term && <>
+          <span className="text-ra-status-success">+{totalAdd}</span>
+          <span className="text-ra-status-error">-{totalDel}</span>
+        </>}
+        {filesUrl && !changes.some(file => file.diff?.trim()) && (
+          <a href={filesUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center text-ra-accent hover:underline">
+            在 GitHub 查看差异
+          </a>
+        )}
+        {view && (changes.length > 8 || filter) && (
+          <input type="search" aria-label="筛选变更文件" placeholder="按文件名或路径筛选"
+            className="ml-auto min-w-0 rounded-md border border-ra-border bg-ra-input px-3 py-2 text-ra-text"
+            value={filter} onChange={event => update({ open, filter: event.currentTarget.value })} />
+        )}
       </div>
 
       <div className="divide-y divide-ra-border rounded-xl border border-ra-border overflow-hidden">
-        {changes.map((c, index) => {
+        {visible.map(({ file: c, index }) => {
           const meta = STATUS_META[c.status];
           const Icon = meta.icon;
-          const isOpen = open[c.path] === true;
+          const canOpen = !previewUnavailable || Boolean(c.diff?.trim());
+          const isOpen = canOpen && open[c.path] === true;
           return (
             <div key={c.path} className="flex flex-col">
               <button
                 type="button"
+                disabled={!canOpen}
                 aria-expanded={isOpen}
                 aria-controls={`diff-${c.path}`}
                 onClick={() =>
-                  setOpen((p) => ({ ...p, [c.path]: p[c.path] !== true }))
+                  update({ filter, open: { ...open, [c.path]: !isOpen } })
                 }
                 className={cn(
                   "flex w-full items-center gap-2 px-3 py-2 text-left",
@@ -138,13 +175,13 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
                 <span className="text-xs text-ra-status-error">
                   -{c.deletions}
                 </span>
-                <ChevronDown
+                {canOpen && <ChevronDown
                   aria-hidden="true"
                   className={cn(
                     "h-4 w-4 text-ra-text-tertiary transition-transform",
                     isOpen && "rotate-180",
                   )}
-                />
+                />}
               </button>
               {isOpen ? (
                 <div

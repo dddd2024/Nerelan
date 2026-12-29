@@ -929,13 +929,20 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_sources WHERE goal_id = platform_goals.id)"
                     " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_dispatch_scopes WHERE goal_id = platform_goals.id)"
                 )
+            title = current.title
+            if (objective != current.objective and current.status in {"DRAFT", "PLANNED", "APPROVED"}
+                    and self.local_goal_source(goal_id)):
+                # A stale generated title also reaches the executor as a separate instruction.
+                from .goal_service import GoalService
+                if title == GoalService._title_from_objective(current.objective):
+                    title = GoalService._title_from_objective(objective)
             cur = self._conn.execute(
-                "UPDATE platform_goals SET objective = ?, status = 'DRAFT', revision = revision + 1, "
+                "UPDATE platform_goals SET title = ?, objective = ?, status = 'DRAFT', revision = revision + 1, "
                 "spec_markdown = '', plan_markdown = '', tasks_json = '[]', acceptance_json = '[]', "
                 "artifact_digest = '', repository = ?, executor_kind = ?, orchestration_mode = ?, binding_ref = ?, "
                 "policy_ref = ?, window_id = ?, updated_at = ? "
                 "WHERE id = ? AND revision = ? AND status <> 'RUNNING'" + guard,
-                (objective, configuration["repository"], configuration["executor_kind"],
+                (title, objective, configuration["repository"], configuration["executor_kind"],
                  configuration["orchestration_mode"], configuration["binding_ref"],
                  "" if configuring else current.policy_ref, "" if configuring else current.window_id,
                  _utc_now(), goal_id, expected_revision),
@@ -1384,9 +1391,15 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                 "AND k.plan_task_id NOT LIKE 'conflict-repair:%' AND t.status <> 'READY_FOR_REVIEW')",
                 (_utc_now(), goal_id))
 
-    def refresh_goal_status(self, goal_id: str) -> GoalRecord:
+    def refresh_goal_status(self, goal_id: str, *, expected_revision: int | None = None) -> GoalRecord:
+        # Strict published-success recovery projects only the revision it settled.
+        if expected_revision is not None:
+            observed = self.get_goal(goal_id)
+            if observed.revision != expected_revision:
+                return observed
         links = self.list_goal_tasks(goal_id)
-        if not links:
+        if (not links or (expected_revision is not None
+                          and any(int(link["goal_revision"]) != expected_revision for link in links))):
             return self.get_goal(goal_id)
         # A rejected model review whose producer repair is still alive is not a
         # blocker: the repair must run and the review is then refreshed. Counting
@@ -1431,14 +1444,25 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
         else:
             status = "RUNNING"
         prior_goal = self.get_goal(goal_id)
+        if (expected_revision is not None and (prior_goal.revision != expected_revision
+                                               or prior_goal.status not in {"RUNNING", "COMPLETED"})):
+            return prior_goal
         with self._lock:
-            self._conn.execute(
-                "UPDATE platform_goals SET status = ?, updated_at = ? "
-                "WHERE id = ? AND status <> ? AND status <> 'SUPERSEDED'",
-                (status, _utc_now(), goal_id, status),
-            )
+            if expected_revision is None:
+                self._conn.execute(
+                    "UPDATE platform_goals SET status = ?, updated_at = ? "
+                    "WHERE id = ? AND status <> ? AND status <> 'SUPERSEDED'",
+                    (status, _utc_now(), goal_id, status),
+                )
+                updated = True  # Preserve existing unfenced projections.
+            else:
+                updated = self._conn.execute(
+                    "UPDATE platform_goals SET status = ?, updated_at = ? "
+                    "WHERE id = ? AND revision = ? AND status = ? AND status <> ? AND status <> 'SUPERSEDED'",
+                    (status, _utc_now(), goal_id, expected_revision, prior_goal.status, status),
+                ).rowcount == 1
         if (
-            status in {"COMPLETED", "BLOCKED"}
+            updated and status in {"COMPLETED", "BLOCKED"}
             and prior_goal.status not in {status, "SUPERSEDED"}
             and os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1"
         ):

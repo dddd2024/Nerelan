@@ -18,7 +18,7 @@ export function SettingsHubPage() {
   const desktop = usePlatformStatus().data?.desktop_assistants;
   const sections = desktop ? [
     { path: "/settings/resources", title: "AI 助手与账号", description: "查看 Codex 和 Claude Code 的登录状态，或设置其他服务" },
-    { path: "/settings/models", title: "可用模型", description: "查看已设置的模型和过去的运行情况" },
+    { path: "/settings/models", title: "已配置模型", description: "查看模型绑定状态和过去的运行情况" },
     { path: "/settings/usage", title: "用量与额度", description: "查看已用多少、还剩多少" },
     { path: "/settings/agents", title: "分工设置", description: "指定谁负责规划、修改和检查" },
     { path: "/settings/appearance", title: "外观", description: "调整主题和配色" },

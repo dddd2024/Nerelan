@@ -62,7 +62,7 @@ export function TaskCard({ task }: TaskCardProps) {
       to={`/tasks/${task.id}`}
       data-testid={`task-card-${task.id}`}
       className={cn(
-        "@container block border-b border-ra-border/70 px-1 py-3 last:border-b-0 sm:px-3",
+        "@container block border-b border-ra-border/70 px-1 py-3.5 last:border-b-0 sm:px-3",
         "transition-colors hover:bg-ra-tertiary focus:outline-none",
         "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ra-accent",
       )}
@@ -74,7 +74,7 @@ export function TaskCard({ task }: TaskCardProps) {
         )}
       >
         <span
-          className="line-clamp-2 text-[15px] font-medium leading-5 text-ra-text [overflow-wrap:anywhere]"
+          className="line-clamp-2 text-[16px] font-medium leading-6 text-ra-text [overflow-wrap:anywhere]"
           title={displayTitle(task.title, 160)}
         >
           {taskTitle(task.title)}
@@ -88,7 +88,7 @@ export function TaskCard({ task }: TaskCardProps) {
         </span>
         {note ? (
           <p
-            className="col-span-2 line-clamp-2 text-[13px] leading-[18px] text-ra-text-secondary [overflow-wrap:anywhere] @min-[50rem]:col-span-1 @min-[50rem]:row-start-2"
+            className="col-span-2 line-clamp-2 text-[14px] leading-5 text-ra-text-secondary [overflow-wrap:anywhere] @min-[50rem]:col-span-1 @min-[50rem]:row-start-2"
             title={rawNote}
           >
             {note}

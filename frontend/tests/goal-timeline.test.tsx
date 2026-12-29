@@ -2,7 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { type ReactNode } from "react";
 import { render, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as platform from "@/lib/platform-client";
 import {
   __setMockGoalStatus,
   __setMockRuns,
@@ -92,10 +93,28 @@ describe("Home goal thread", () => {
     expect(screen.getByTestId("thread-tool-a2").textContent).not.toContain("Repository change");
     const header = within(message).getByTestId("thread-attempt-header");
     expect(header).toHaveTextContent("OpenCode · codex-gpt-6.1-sol");
-    expect(header).toHaveTextContent("有新活动");
+    expect(header).toHaveTextContent("上次记录有活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
     // Semantic activity, never an exact wall-clock stamp.
     expect(message.textContent).not.toContain("09:41");
+  });
+
+  it("shows OpenCode tool reports as separate historical notes and the last report in the execution track", async () => {
+    const description = "Observed session-bound OpenCode stream progress";
+    const reports = ["REQUESTED", "START_REPORTED", "TERMINAL_REPORTED"] as const;
+    await mount(makeRun({ task_id: "t-active", activity: reports.map((phase, index) => ({
+      ...activity(`obs-${index}`, "DIAGNOSTIC", "Diagnostic", {
+        type: "EXECUTOR_PROGRESS", progress_kind: "stream", description, timestamp: secondsAgo(7 - index),
+      }), tool_phase: phase,
+    })) }));
+    const message = turn("t-active");
+    const expected = ["工具请求已上报", "工具启动已上报", "工具结束已上报（成败未确认）"];
+    for (const label of expected) {
+      expect(within(message).getByText(`${label} · ${description}`)).toBeInTheDocument();
+    }
+    expect(within(message).queryByTestId("thread-tool-group")).not.toBeInTheDocument();
+    expect(screen.getByTestId("execution-observation-T001")).toHaveTextContent(`${expected[2]} · ${description}`);
+    expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
   });
 
   it.each([["WAITING", "等待中"], ["STALE", "疑似停滞"], ["VALIDATING", "验证中"]])(
@@ -118,6 +137,60 @@ describe("Home goal thread", () => {
     expect(within(message).getByTestId("thread-attempt-header")).toHaveTextContent("停下");
     expect(within(message).getByTestId("thread-attempt-header")).not.toHaveTextContent("有新活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("已停下");
+  });
+
+  it.each([
+    ["INTERRUPTED", { classification: "", message: "Durable run interrupted: lease expired", detail: "" }, "执行中断"],
+    ["INTERRUPTED", null, "执行中断"],
+    ["FAILED", { classification: "", message: "Fixture execution failed", detail: "" }, "执行失败"],
+    ["INTERRUPTED", { classification: "executor_stalled", detail: "opencode_stalled:900", message: "Fixture stalled" }, "Agent 长时间没有任何输出，已被停止"],
+  ] as const)("keeps Home settlement consistent with %s and the specific reason", async (status, failure, label) => {
+    await mount(makeRun({ task_id: "t-active", status, state: status, liveness: "TERMINAL" }), status, { failure });
+    await waitFor(() => expect(screen.getByTestId("goal-settlement-card-what")).toHaveTextContent(`停下了：${label}`));
+    if (status === "INTERRUPTED" && (!failure || !failure.classification)) {
+      expect(screen.getByTestId("goal-settlement-card")).toHaveTextContent("查看执行记录，确认任务停在哪一步。");
+    }
+    if (failure?.message) {
+      expect(within(turn("t-active")).getByTestId("thread-stop-details")).toHaveTextContent(failure.message);
+    }
+  });
+
+  const interrupted = { task_id: "t-active", plan_task_id: "T001", status: "INTERRUPTED", title: "First",
+    failure: { classification: "", message: "lease expired", detail: "" } };
+
+  it("keeps a running Goal's interrupted link consistent in the thread and track without settlement", async () => {
+    __setMockGoalStatus(GOAL_ID, { status: "RUNNING", task_links: [interrupted] });
+    rtlRender(<HomePage />, { wrapper: makeWrapper() });
+    expect(await screen.findByTestId("thread-stop")).toHaveTextContent("执行中断");
+    const track = await screen.findByTestId("execution-step-T001");
+    expect(track).toHaveTextContent("查看执行记录，确认任务停在哪一步。");
+    expect(track).not.toHaveTextContent("执行失败");
+    expect(screen.queryByTestId("goal-settlement-card")).not.toBeInTheDocument();
+  });
+
+  it("settles the first interrupted step even with a later queued step", async () => {
+    __setMockGoalStatus(GOAL_ID, { status: "BLOCKED", task_links: [
+      interrupted, { task_id: "q2", plan_task_id: "T002", status: "QUEUED", title: "Later" },
+    ] });
+    rtlRender(<HomePage />, { wrapper: makeWrapper() });
+    await screen.findByTestId("execution-step-T002");
+    expect(await screen.findByTestId("goal-settlement-card-what")).toHaveTextContent("停下了：执行中断");
+  });
+
+  it("uses current interruption over a stale RUNNING timeline for the same task", async () => {
+    __setMockGoalStatus(GOAL_ID, { status: "BLOCKED", task_links: [interrupted] });
+    const stale = await platform.fetchGoalTimeline(GOAL_ID);
+    stale.steps[0].status = "RUNNING";
+    stale.steps[0].attempts[0] = attempt(1, interrupted.task_id, "RUNNING", "", null);
+    const read = vi.spyOn(platform, "fetchGoalTimeline").mockResolvedValue(stale);
+    try {
+      rtlRender(<HomePage />, { wrapper: makeWrapper() });
+      await screen.findByTestId("thread-stop-details");
+      expect(read).toHaveBeenCalled();
+      expect(screen.getByTestId("goal-settlement-card-what")).toHaveTextContent("停下了：执行中断");
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("presents finished work without claiming it is still running", async () => {

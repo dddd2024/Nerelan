@@ -85,7 +85,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
   );
 
   return (
-    <div data-testid="task-inbox" className="space-y-4">
+    <div data-testid="task-inbox" className="space-y-6">
       <Section
         title="需要你处理"
         testId="section-needs-attention"
@@ -135,7 +135,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
   );
 }
 
-const sectionHeading = "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-ra-base px-2 py-2 text-sm font-semibold text-ra-text sm:px-3";
+const sectionHeading = "flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-ra-border px-2 py-2.5 text-[15px] font-semibold text-ra-text sm:px-3";
 
 function Section({
   title,

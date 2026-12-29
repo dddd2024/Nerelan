@@ -198,7 +198,7 @@ def build_cost_report(store: Any, rows: list[Mapping[str, Any]], *,
             "quota is the opportunity value of consumed allowance, priced by Magpie.",
             "An attempt with unattributed or unpriced requests carries null, never 0.",
             "Without verified export coverage, cash/quota all-in metrics remain unknown; matched rows are lower bounds.",
-            "Attribution is time-window + executor based until a shared join key exists.",
+            "Attribution prefers session identity. A time-window and executor match cannot override a conflicting session.",
         ],
     }
 
@@ -358,15 +358,20 @@ def doctor_report(*, exe_configured: bool, magpie_status: Optional[str],
         warnings.append(f"ambiguity_rate={ambiguity}: attribution is mostly by time window")
     if summary.get("attributed") == 0:
         warnings.append("no request was attributed to a task")
+    mismatches = summary.get("session_mismatches", 0)
+    if mismatches:
+        warnings.append(f"{mismatches} requests excluded because the task and request sessions differ")
+        next_step = "check session identities and export coverage in the existing records, then re-run --doctor"
+    elif blockers:
+        next_step = "produce at least one run with a session id and overlapping usage, then re-run --doctor"
+    else:
+        next_step = "run the comparison: --save baseline.json before switching strategy"
     return {
         "ready": not blockers,
         "checks": checks,
         "blockers": blockers,
         "warnings": warnings,
-        "next": ("run the comparison: --save baseline.json before switching strategy"
-                 if not blockers else
-                 "produce at least one run with a session id and overlapping usage, "
-                 "then re-run --doctor"),
+        "next": next_step,
     }
 
 
@@ -455,9 +460,11 @@ def _planning_brief(receipts, bounds):
         raise ValueError("no planning receipts in the requested range")
     rounds = {row["round"] for row in rows}
     counts = Counter(row["status"] for row in rows)
-    failed = [row for row in rows if row["status"] == "FAILED"]
+    failed = sorted((row for row in rows if row["status"] == "FAILED"), key=lambda row: row["id"])
     reasons = Counter(row["error"] for row in failed)
-    top = max(reasons, key=reasons.get, default=None)  # first occurrence breaks a tie
+    # Match the database receipt order and preserve the single-reason JSON schema.
+    top = max(reasons, key=reasons.get, default=None)
+    leaders = [reason for reason in reasons if reasons[reason] == reasons[top]] if top else []
     top_rows = [row for row in failed if row["error"] == top]
     report = dict(rounds=len(rounds), attempts=len(rows), planned=counts["PLANNED"], failed=len(failed),
         unsettled=counts["RUNNING"], missing_usage=sum(
@@ -471,11 +478,17 @@ def _planning_brief(receipts, bounds):
     lines = [f"# 第 {min(rounds)} 至 {max(rounds)} 轮规划简报", "",
         "共 {rounds} 轮，{attempts} 次尝试。生成计划 {planned} 次，失败 {failed} 次，另有 {unsettled} 次未结算。".format(**display)]
     if top:
-        lines += ["", "最常见的失败是 `{top_error}`，共 {top_error_count} 次，累计 {top_error_ms} 毫秒。".format(**display),
-            "失败累计耗时 {failed_ms} 毫秒。已观测失败输入 {observed_failed_input}、输出 {observed_failed_output} Token。".format(**display)]
+        if len(leaders) > 1:
+            names = "、".join(f"`{reason}`" for reason in leaders)
+            lines += ["", f"并列最多的失败原因：{names}，各 {reasons[top]} 次。"]
+        else:
+            lines += ["", "最常见的失败是 `{top_error}`，共 {top_error_count} 次，累计 {top_error_ms} 毫秒。".format(**display)]
+        lines += ["失败累计耗时 {failed_ms} 毫秒。已观测失败输入 {observed_failed_input}、输出 {observed_failed_output} Token。".format(**display)]
     lines += ["", "全部记录中有 {missing_usage} 条缺少输入或输出计量。现金成本为 UNKNOWN。各次耗时相加不能代表可节省的时间。".format(**display)]
     if top:
-        if top in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
+        if len(leaders) > 1:
+            action = "先分别核对并列原因，再决定哪些任务需要换路、修正或重试。"
+        elif top in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
             action = "先暂停同一账户的重复尝试，核实额度恢复时间。有符合要求的其他账户时再换路。"
         elif top == "artifact_input_requires_functional_checks":
             action = "先核对交付依赖的两端。产出步骤和接收步骤都应列出可运行的校验，审查步骤也要列出。"
@@ -576,7 +589,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     attribution = report["attribution"]
     print(f"attempts={report['window']['attempts']} requests={report['window']['requests']} "
           f"attributed={attribution['attributed']} ambiguous={attribution['ambiguous']} "
-          f"overlap={attribution['overlap']}")
+          f"session_mismatches={attribution.get('session_mismatches', 0)} overlap={attribution['overlap']}")
     planning = report["goal_planning_coverage"]
     if planning["available"]:
         print(f"goal planning coverage: completed={len(planning['completed_goals'])} "
