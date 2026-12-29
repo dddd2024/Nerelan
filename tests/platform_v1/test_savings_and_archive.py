@@ -214,3 +214,71 @@ def test_mixed_case_archive_and_dependencies_stay_out_of_context_and_moves(tmp_p
     for path in [".GiT/config", "notes/.. /file", "folder/file:stream"]:
         with pytest.raises(ValueError, match="invalid_relative_path"):
             restore_archived_item(tmp_path, path)
+
+
+def _short_name(path: Path) -> str:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    assert 0 < size < len(buffer)
+    short = Path(buffer.value).name
+    if short.casefold() == path.name.casefold():
+        pytest.skip("this volume does not generate 8.3 names")
+    assert (path.parent / short).samefile(path)
+    return short
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3 aliases")
+@pytest.mark.parametrize("name", [".git", "Node_Modules", "Production reports 2025"])
+@pytest.mark.parametrize("restore", [True, False])
+def test_short_alias_cannot_redirect_a_directory_move(tmp_path, name, restore):
+    history = tmp_path / "Archive"
+    src, dst = (history, tmp_path) if restore else (tmp_path, history)
+    destination = dst / name
+    destination.mkdir(parents=True)
+    rel = Path(_short_name(destination)) / "local.txt"
+    original = src / rel
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"keep here")
+    if restore:
+        with pytest.raises(ValueError, match="invalid_restore_target"):
+            restore_archived_item(tmp_path, rel.as_posix())
+    else:
+        assert archive_stale_items(tmp_path, now=time.time() + 35 * 86400) == []
+    assert original.read_bytes() == b"keep here"
+    assert not (destination / rel.name).exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3 aliases")
+def test_restore_checks_the_stored_filename_as_well_as_directories(tmp_path):
+    note = tmp_path / "archive" / "Quarterly report notes.txt"
+    note.parent.mkdir()
+    note.write_bytes(b"original")
+    with pytest.raises(FileNotFoundError):
+        restore_archived_item(tmp_path, _short_name(note))
+    assert note.read_bytes() == b"original"
+
+
+def test_literal_tilde_in_the_original_name_round_trips(tmp_path):
+    old = tmp_path / "REAL~1" / "note~2.txt"
+    old.parent.mkdir()
+    old.write_bytes(b"original")
+    rel = old.relative_to(tmp_path).as_posix()
+    assert archive_stale_items(tmp_path, now=time.time() + 35 * 86400) == [rel]
+    assert [entry["path"] for entry in list_archived_items(tmp_path)] == [rel]
+    assert restore_archived_item(tmp_path, rel) == rel
+    assert old.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3 aliases")
+def test_caller_supplied_short_parent_is_not_a_redirect_within_the_project(tmp_path):
+    parent = tmp_path / "Parent with spaces"
+    parent.mkdir()
+    work = tmp_path / _short_name(parent) / "project"
+    work.mkdir()
+    note = work / "draft.txt"
+    note.write_bytes(b"old")
+    assert archive_stale_items(work, now=time.time() + 35 * 86400) == ["draft.txt"]
+    assert restore_archived_item(work, "draft.txt") == "draft.txt"
+    assert note.read_bytes() == b"old"

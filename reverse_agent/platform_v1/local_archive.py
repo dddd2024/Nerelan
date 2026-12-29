@@ -43,31 +43,37 @@ def _safe_relative(rel_path: str) -> Path:
     return Path(*parts)
 
 
-def _plain(path: Path) -> os.stat_result | None:
+def _plain(path: Path, *, check_name: bool = False) -> os.stat_result | None:
     # lstat keeps the link visible. Resolving first would silently turn a
     # Windows directory junction into the directory it points to.
     try:
         info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        # Compare the actual long name only after excluding redirects. A
+        # literal folder named "REAL~1" is valid, an 8.3 alias for another
+        # directory (even .git) would restore to a different path.
+        if os.name == "nt" and check_name and _name(path.resolve(strict=True).name) != _name(path.name):
+            return None
     except OSError:
-        return None
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return None
     return info
 
 
-def _directory(path: Path, *, create: bool = False) -> bool:
+def _directory(path: Path, *, project: Path | None = None, create: bool = False) -> bool:
     """Check components from the root down before entering or creating a child."""
     for part in (*reversed(path.parents), path):
-        if create and not os.path.lexists(part):
+        child = project is not None and project in part.parents
+        if child and create and not os.path.lexists(part):
             part.mkdir(exist_ok=True)
-        info = _plain(part)
+        info = _plain(part, check_name=child)
         if info is None or not stat.S_ISDIR(info.st_mode):
             return False
     return True
 
 
-def _files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
-    if not _directory(root):
+def _files(root: Path, *, project: Path | None = None) -> Iterator[tuple[Path, os.stat_result]]:
+    if not _directory(root, project=project):
         return
     for current, dirs, files in os.walk(root, followlinks=False):
         folder = Path(current)
@@ -126,7 +132,7 @@ def archive_stale_items(
             continue
         rel = src.relative_to(root_path)
         dst = archive_root / rel
-        if not _directory(dst.parent, create=True) or os.path.lexists(dst):
+        if not _directory(dst.parent, project=root_path, create=True) or os.path.lexists(dst):
             continue
         try:
             _move_new(src, dst, info)
@@ -138,9 +144,10 @@ def archive_stale_items(
 
 def list_archived_items(root: str | Path) -> list[dict[str, Any]]:
     """List files currently stored under ``root/archive/``."""
-    archive_root = Path(root).absolute() / ARCHIVE_DIR_NAME
+    project = Path(root).absolute()
+    archive_root = project / ARCHIVE_DIR_NAME
     return [{"path": path.relative_to(archive_root).as_posix(), "size_bytes": info.st_size,
-             "mtime": info.st_mtime} for path, info in sorted(_files(archive_root))]
+             "mtime": info.st_mtime} for path, info in sorted(_files(archive_root, project=project))]
 
 
 def restore_archived_item(root: str | Path, rel_path: str) -> str:
@@ -148,11 +155,11 @@ def restore_archived_item(root: str | Path, rel_path: str) -> str:
     root_path = Path(root).absolute()
     rel = _safe_relative(rel_path)
     src = root_path / ARCHIVE_DIR_NAME / rel
-    info = _plain(src) if _directory(src.parent) else None
+    info = _plain(src, check_name=True) if _directory(src.parent, project=root_path) else None
     if info is None or not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError("archived_item_not_found")
     dst = root_path / rel
-    if not _directory(dst.parent, create=True):
+    if not _directory(dst.parent, project=root_path, create=True):
         raise ValueError("invalid_restore_target")
     if os.path.lexists(dst):
         raise FileExistsError("restore_target_already_exists")
