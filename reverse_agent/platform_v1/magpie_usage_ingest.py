@@ -621,15 +621,32 @@ def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return [*indexed.values(), *anonymous]
 
 
+def _can_price_credits(row: Mapping[str, Any]) -> bool:
+    """Rate samples require a real answering account and a usable denominator."""
+    provider = row.get("provider")
+    account = row.get("account_id") or row.get("provider_account")
+    if (not isinstance(provider, str) or not provider.strip() or unknown_session_provider(provider)
+            or not isinstance(account, str) or not account.strip()):
+        return False
+    # The runtime reader can present flat in/out fields. CSV rows retain
+    # missing counters and the version that distinguishes old padded zeros.
+    counts = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
+    core = {k: counts.get(k, counts.get(alias)) for k, alias in (("input", "in"), ("output", "out"))}
+    if not _reported_counters({"tokens": core, "normalization_version": row.get("normalization_version")}):
+        return False
+    return any(type(n) is int and n > 0 for n in (
+        core["input"], core["output"], counts.get("cache_read"), counts.get("cache_write")))
+
+
 def routing_usage_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """Give raw exports and reopened caches the same cost evidence."""
     result = []
     for row in _unique_rows(row for row in rows if isinstance(row, Mapping)):
         if row.get("usage_conflict") or row.get("token_conflict"):
             result.extend(dict(row, served_model=model) for model in sorted(rate_models(row)))
-        elif row.get("creator_id") and not row.get("account_id"):
-            # A creator-only report can still describe load. Do not use its
-            # credits to price the answering account or rank its model.
+        elif row.get("reported_credits") is not None and not _can_price_credits(row):
+            # Keep the source subtotal in reports and the observed load in
+            # rate limits. Only the routing view loses this price sample.
             result.append(dict(row, reported_credits=None))
         else:
             result.append(row)
@@ -649,7 +666,14 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
 
 
 def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
-    ordered = sorted(known, key=lambda key: str(known[key].get("rate_time") or known[key].get("time") or ""))
+    def recency(key: _RequestKey) -> tuple[float, bool]:
+        row = known[key]
+        # Exports mix UTC and local RFC3339 offsets. For a tie at the cap,
+        # prefer the response digest that can still corroborate a later log.
+        when = parse_time(row.get("rate_time") or row.get("time"))
+        return (when if when is not None else -math.inf, len(known) > limit and bool(row.get("response_ref")))
+
+    ordered = sorted(known, key=recency)
     kept = {key: known[key] for key in ordered[-limit:]}
     if len(kept) < len(known):
         # If trimming splits a confirmed pair, prefer the gateway record.

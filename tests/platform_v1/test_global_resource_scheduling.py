@@ -175,7 +175,9 @@ def test_unchanged_counters_cannot_discount_a_disputed_price_or_identity(tmp_pat
 
 @pytest.mark.parametrize("limit", [1, 5])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_paired_gateway_preserves_recent_log_pressure_and_its_own_charge_time(tmp_path, monkeypatch, limit, reverse):
+@pytest.mark.parametrize("mixed_offsets", [None, "east", "west"])
+def test_paired_gateway_preserves_recent_log_pressure_and_its_own_charge_time(
+        tmp_path, monkeypatch, limit, reverse, mixed_offsets):
     from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv, read_cache
     from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
 
@@ -186,11 +188,26 @@ def test_paired_gateway_preserves_recent_log_pressure_and_its_own_charge_time(tm
     path = tmp_path / "rates.jsonl"
     host = CombinedTrustedHost.__new__(CombinedTrustedHost)
     monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
-    for row in ([gateway, log] if reverse else [log, gateway]):
-        merge_into_cache([row], path=path, limit=limit)
+    if mixed_offsets:
+        older = dict(gateway, request_id="r2", response_ref=None)
+        if mixed_offsets == "east":
+            older["time"] = "2026-11-04T19:58:00+08:00"  # 11:58 UTC
+        else:
+            log["time"] = "2026-11-04T04:00:00-08:00"  # 12:00 UTC
+        rows = [gateway, older, log]
+        if reverse:
+            rows.reverse()
+        merge_into_cache(rows[:2], path=path, limit=limit)
+        merge_into_cache(rows[2:], path=path, limit=limit)
+    else:
+        for row in ([gateway, log] if reverse else [log, gateway]):
+            merge_into_cache([row], path=path, limit=limit)
     assert merge_into_cache([gateway], path=path, limit=limit) == 0
-    actual, = read_cache(path)
+    stored = read_cache(path)
+    assert len(stored) == (2 if mixed_offsets and limit > 1 else 1)
+    actual, = [row for row in stored if row["request_id"] == "r1"]
     assert actual["time"] == gateway["time"] and actual["reported_credits"] == 3
+    assert actual["rate_time"] == log["time"]
     now = datetime.fromisoformat(log["time"]).timestamp()
     limits = {"workbuddy": {"tpm_limit": 800}}
     assert host._recent_pool_rates(limits, now=now) == ({"workbuddy": 1}, {"workbuddy": 1000})
@@ -208,6 +225,64 @@ def test_creator_only_cannot_supply_a_zero_rate_to_routing():
     for data in (_telemetry_by_member([row]), observed_credit_multipliers([row])):
         info = data["workbuddy/kimi-k3"]
         assert info["credit_samples"] == 0 and info["credits_per_1m"] is None
+
+
+@pytest.mark.parametrize("account,counts,eligible,load", [
+    ("", "10,2", False, 12), ("answerer", "10,", False, 10), ("answerer", ",2", False, 2),
+    ("answerer", "10,invalid", False, 10), ("answerer", "10,2", True, 12), ("answerer", "10,0", True, 10),
+])
+@pytest.mark.parametrize("credits", [0, 3])
+def test_learning_requires_the_payer_and_both_counts_but_keeps_load(
+        tmp_path, monkeypatch, account, counts, eligible, load, credits):
+    from reverse_agent.platform_v1.group_sync import _telemetry_by_member
+    from reverse_agent.platform_v1.magpie_usage_ingest import cost_facts, merge_into_cache, parse_usage_csv, read_cache
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers, resolve_credit_multiplier
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    model = "workbuddy/kimi-k3"
+    row, = parse_usage_csv(
+        "time,request_id,agent,provider,session_account,provider_account,served_model,input_tokens,output_tokens,credits,cost_usd\n"
+        f"2026-11-04T12:00:00Z,r1,codex,openai,,{account},{model},{counts},{credits},0\n")
+    path = tmp_path / "rates.jsonl"
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
+    merge_into_cache([row], path=path)
+    host = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    now = datetime.fromisoformat(row["time"]).timestamp()
+    assert host._recent_pool_rates({"workbuddy": {"tpm_limit": 20}}, now=now) == (
+        {"workbuddy": 1}, {"workbuddy": load})
+    for data in ([row], read_cache(path)):
+        before = cost_facts(data)
+        assert before["totals"]["reported_credits_subtotal"] == credits
+        observed = observed_credit_multipliers(data)
+        for metrics in (_telemetry_by_member(data), observed):
+            assert metrics[model]["credit_samples"] == int(eligible)
+            assert metrics[model]["credits_per_1m"] == (round(credits * 1e6 / load, 4) if eligible else None)
+        explicit = resolve_credit_multiplier(
+            {"model_id": model}, {"models": {model: {"credit_multiplier": 1.7}}}, observed_multipliers=observed)
+        assert explicit["effective"] == 1.7 and explicit["source"] == "configured"
+        assert cost_facts(data) == before
+
+
+@pytest.mark.parametrize("payer,output", [("", "2"), ("known", "")])
+def test_missing_price_evidence_does_not_beat_a_known_low_rate(payer, output):
+    from reverse_agent.platform_v1.group_sync import plan_group_sync
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers
+
+    names = ["workbuddy", "raccoon"]
+    models = {"data": [{"id": f"{p}/glm-5.3"} for p in names]}
+    quotas = {"accounts": [{"provider": p, "state": "FRESH",
+                            "windows": [{"name": "Credits", "remaining_percent": 70.0}]} for p in names]}
+    weak, known = parse_usage_csv(
+        "request_id,agent,provider,provider_account,served_model,input_tokens,output_tokens,credits,cost_usd\n"
+        f"r1,codex,workbuddy,{payer},workbuddy/glm-5.3,10000,{output},0,0\n"
+        "r2,codex,raccoon,paid,raccoon/glm-5.3,9999,1,1,0.1\n")
+    for rows in ([weak, known], [known, weak]):
+        group = plan_group_sync(models, quotas, rows)["groups"]["group/nerelan-glm-5-3"]
+        assert group["members"][0] == "raccoon/glm-5.3"
+    # Adding a valid row for the same member does not mix in the weak denominator.
+    mixed = observed_credit_multipliers([weak, dict(known, served_model=weak["served_model"])])
+    assert mixed["workbuddy/glm-5.3"]["credits_per_1m"] == 100
 
 
 def test_conflict_cannot_earn_a_cache_or_credit_discount_in_group_order():
@@ -503,10 +578,12 @@ def test_shared_account_pool_rpm_tpm_observed_multipliers_and_promotional_free(t
     assert tpm_exc.value.decision.get("temporary_resource_blocked") is True
 
     # Auto per-namespace multiplier derivation without baseline_credits_per_1m, and Owner config wins precedence.
-    obs = observed_credit_multipliers([
+    examples = [
         {"served_model": "workbuddy/kimi-k3", "provider": "anthropic", "tokens": {"input": 500_000, "output": 500_000}, "reported_credits": 100.0},
         {"served_model": "workbuddy/claude-sonnet-4-6", "provider": "anthropic", "tokens": {"input": 500_000, "output": 500_000}, "reported_credits": 400.0},
-    ])
+    ]
+    assert all(m["credit_samples"] == 0 for m in observed_credit_multipliers(examples).values())
+    obs = observed_credit_multipliers([dict(r, account_id="acct_fixture") for r in examples])
     assert configured_credit_multiplier_for({"binding_id": "wb-1", "model_id": "workbuddy/kimi-k3"}, loaded) is None
     res_obs = resolve_credit_multiplier({"binding_id": "wb-1", "model_id": "workbuddy/kimi-k3"}, loaded, observed_multipliers=obs)
     assert res_obs["source"] == "observed" and res_obs["effective"] == 1.0
