@@ -125,7 +125,43 @@ def _has_task_subtotal(row: Any) -> bool:
                  or (row["status"] == "PARTIAL" and row["source_kind"] == "native_summary")))
 
 
-def accounting_rows(rows: list[Any]) -> list[Any]:
+def _completions(conn: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+    marks = ",".join("?" * len(ids))
+    completion: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(f"SELECT task_id, metadata FROM task_events WHERE type = 'EXECUTOR_COMPLETED' "
+                            f"AND task_id IN ({marks}) ORDER BY seq", ids):
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if isinstance(metadata, dict):
+            previous = completion.get(row["task_id"], {})
+            # A later identity-only event is not a correction to the same
+            # executor's token or cost receipt. Never cross known identities.
+            if (not isinstance(metadata.get("token_usage"), dict) and previous
+                    and all(not previous.get(k) or not metadata.get(k) or previous[k] == metadata[k]
+                            for k in ("execution_id", "agent_session_id"))):
+                for k in ("models", "cli_reported_cost_usd", "token_usage", "execution_id", "agent_session_id"):
+                    if metadata.get(k) is None and k in previous:
+                        metadata[k] = previous[k]
+            completion[row["task_id"]] = metadata
+    return completion
+
+
+def _positive_completion(row: Any, meta: Mapping[str, Any]) -> bool:
+    if meta.get("role", "executor") != "executor" or (
+        meta.get("execution_id") and meta["execution_id"] != row["execution_id"]
+    ):
+        return False
+    cost = meta.get("cli_reported_cost_usd")
+    if type(cost) in (int, float) and cost > 0:
+        return True
+    usage = meta.get("token_usage")
+    return isinstance(usage, Mapping) and any((_int(usage.get(k)) or 0) > 0 for k in (
+        "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens"))
+
+
+def accounting_rows(rows: list[Any], completion: Mapping[str, Mapping[str, Any]]) -> list[Any]:
     """Use message totals before gateway totals, within the same execution role."""
     def positive(r: Any) -> bool:
         return any((r[field] or 0) > 0 for field in (
@@ -152,7 +188,13 @@ def accounting_rows(rows: list[Any]) -> list[Any]:
             groups.setdefault(key, []).append(r)
         for group in groups.values():
             totals = [r for r in group if r["source_kind"] == summary and _has_task_subtotal(r)]
-            if not totals:
+            if (summary == "magpie_measured" and totals and totals[0]["role"] == "executor"
+                    and not any(map(positive, group))
+                    and _positive_completion(totals[0], completion.get(totals[0]["task_id"], {}))):
+                # Several models can share an unallocated native total.
+                # No zero row in this group can displace that evidence.
+                selected.extend(dict(r, status="UNKNOWN", cache_read_units=None) for r in group)
+            elif not totals:
                 selected.extend(group)
             elif not any(map(positive, totals)) and any(
                 r["source_kind"] != summary and (positive(r) or (r["cost_micro_units"] or 0) > 0)
@@ -169,15 +211,26 @@ def accounting_rows(rows: list[Any]) -> list[Any]:
     return collapse(collapse(rows, "assistant_message"), "magpie_measured")
 
 
-def observation_list_price(rows: list[Any]) -> tuple[float | None, int]:
+def _observation_list_price(rows: list[Any], completion: Mapping[str, Any]) -> tuple[float | None, int]:
     """Price selected rows by model. Return the estimate and count of unpriced rows."""
     from ..model_access.pricing import equivalent_cost, vendor_for
 
+    # An independent review is not the entire price when the executor's
+    # usage survives only on the completion event, with no model split.
+    if rows and all(r["role"] == "reviewer" for r in rows) and any(
+        _positive_completion(r, completion) for r in rows
+    ):
+        return None, 1
     total = 0.0
     unknown = 0
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row["status"] not in {"OBSERVED", "PARTIAL"}:
+        # A truncated OpenCode message or a partial gateway aggregate can
+        # have all five counters. Neither is a complete amount to add.
+        if row["status"] not in {"OBSERVED", "PARTIAL"} or (
+            row["source_kind"] in {"assistant_message", "step_finish", "magpie_measured"}
+            and not _has_task_subtotal(row)
+        ):
             unknown += 1
             continue
         is_native = row["source_kind"] == "native_summary"
@@ -220,7 +273,7 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
 @_store_locked
 def task_usage_snapshot(
     store: Any, *, limit: int = 500, price_ids: tuple[str, ...] = (),
-) -> tuple[list[dict[str, Any]], dict[str, list[Any]]]:
+) -> tuple[list[dict[str, Any]], dict[str, tuple[list[Any], float | None]]]:
     """Read each source once for both the normalized counters and per-model estimates."""
     conn = store._conn
     tasks = conn.execute(
@@ -228,7 +281,6 @@ def task_usage_snapshot(
         "AND status IN ({}) ORDER BY rowid DESC LIMIT ?".format(",".join("?" * (len(OK_STATUSES) + 1))),
         (*sorted(OK_STATUSES), "FAILED", limit)).fetchall()
     ids = [row["id"] for row in tasks]
-    marks = ",".join("?" * len(ids))
     observation_ids = list(dict.fromkeys([*ids, *price_ids]))
     placeholders = ",".join("?" * len(observation_ids))
     by_task: dict[str, list[Any]] = {}
@@ -240,13 +292,17 @@ def task_usage_snapshot(
             "output_units, reasoning_units FROM task_usage_observations "
             f"WHERE task_id IN ({placeholders}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')",
             observation_ids).fetchall()
-    for row in accounting_rows(rows):
+    completion = _completions(conn, observation_ids)
+    has_non_review = set()
+    for row in accounting_rows(rows, completion):
         task_id = row["task_id"]
         by_task.setdefault(task_id, []).append(row)
         if row["cache_read_units"] is None:
             missing_cache_reads.add(task_id)
         if not _has_task_subtotal(row):
             continue
+        if row["role"] != "reviewer":
+            has_non_review.add(task_id)
         acc = per_task.setdefault(task_id, {
             "input": 0, "cache_read": None, "cache_write": None,
             "output": 0, "reasoning": None,
@@ -263,22 +319,23 @@ def task_usage_snapshot(
         extra_reason = 0 if row["source_kind"] == "native_summary" else (reason or 0)
         acc["output"] += int(row["output_units"]) + extra_reason
     observed = per_task
-    completion: dict[str, dict[str, Any]] = {}
-    for row in conn.execute(f"SELECT task_id, metadata FROM task_events WHERE type = 'EXECUTOR_COMPLETED' "
-                            f"AND task_id IN ({marks}) ORDER BY seq", ids):
-        try:
-            metadata = json.loads(row["metadata"] or "{}")
-        except (ValueError, TypeError):
-            continue
-        if isinstance(metadata, dict):
-            completion[row["task_id"]] = metadata
     records = []
     for row in tasks:
         meta = completion.get(row["id"], {})
         counters = observed.get(row["id"])
         source = "usage_observation"
-        if counters is None and isinstance(meta.get("token_usage"), dict):
-            counters, source = _native(meta["token_usage"], row["executor_kind"]), "executor_completed"
+        if row["id"] not in has_non_review and isinstance(meta.get("token_usage"), dict):
+            native = _native(meta["token_usage"], row["executor_kind"])
+            if counters is None:
+                counters, source = native, "executor_completed"
+            elif (native is not None and row["executor_kind"] in {"claude_code", "codex"}
+                  and any(_positive_completion(r, meta) for r in by_task[row["id"]])):
+                # A separately observed reviewer is not the native executor.
+                for key, value in native.items():
+                    if value is not None:
+                        counters[key] = (counters[key] or 0) + value
+                if native["cache_read"] is None:
+                    missing_cache_reads.add(row["id"])
         models = [name for name in meta.get("models", []) if isinstance(name, str)][:8]
         cost = meta.get("cli_reported_cost_usd")
         records.append({
@@ -290,7 +347,11 @@ def task_usage_snapshot(
             "observed_at": meta.get("observed_at"), "turn_count": _int(meta.get("turn_count")),
             "cli_reported_cost_usd": float(cost) if type(cost) in (int, float) and cost >= 0 else None,
         })
-    return records, by_task
+    priced = {
+        tid: (by_task[tid], _observation_list_price(by_task[tid], completion.get(tid, {}))[0])
+        for tid in price_ids if tid in by_task
+    }
+    return records, priced
 
 
 @_store_locked
@@ -415,8 +476,11 @@ def task_feedback_metrics(store: Any, task_id: str) -> dict[str, Any]:
             "SELECT task_id, execution_id, role, source_id, model_id, source_kind, status, cost_micro_units, "
             "input_units, cache_read_units, cache_write_units, "
             f"output_units, reasoning_units FROM task_usage_observations WHERE {where}", params).fetchall()
-        selected = accounting_rows(rows)
-        estimate, unknown = observation_list_price(selected)
+        needs_completion = any(r["source_kind"] == "magpie_measured" for r in rows) or (
+            rows and all(r["role"] == "reviewer" for r in rows))
+        completion = _completions(conn, [task_id]) if needs_completion else {}
+        selected = accounting_rows(rows, completion)
+        estimate, unknown = _observation_list_price(selected, completion.get(task_id, {}))
         metrics.update(observation_count=len(selected), unpriced_observations=unknown)
         if estimate is not None:
             metrics.update(cost_units=estimate, cost_state="ESTIMATED_LIST_PRICE")

@@ -1094,7 +1094,7 @@ def reconcile_task_settlements(
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
     ``credit_debit``, ``list_price_estimate_usd``).
     """
-    from .usage_ledger import observation_list_price, task_usage_snapshot
+    from .usage_ledger import task_usage_snapshot
     from ..model_access import pricing
 
     attempts = attempts_from_store(store, limit=limit)
@@ -1106,11 +1106,8 @@ def reconcile_task_settlements(
     for task_id, entry in sorted(correlated["attempts"].items()):
         ledger = ledger_by_task.get(task_id)
         tokens = ledger.get("tokens") if ledger else None
-        obs_rows = by_task.get(task_id, [])
-        list_est = None
-        if obs_rows:
-            list_est, _ = observation_list_price(obs_rows)
-        elif ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
+        obs_rows, list_est = by_task.get(task_id, ([], None))
+        if not obs_rows and ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
             models = [m for m in (ledger.get("models") or ()) if isinstance(m, str) and m]
             if len(models) == 1:
                 eq = pricing.equivalent_cost(models[0], {
