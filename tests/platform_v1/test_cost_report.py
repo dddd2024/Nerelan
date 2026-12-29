@@ -89,6 +89,28 @@ def test_report_keeps_legacy_and_all_in_side_by_side():
     assert json.dumps(report)  # JSON-safe end to end
 
 
+def test_console_does_not_round_a_small_positive_estimate_to_zero(monkeypatch, capsys):
+    from reverse_agent.platform_v1 import cost_report
+
+    store = TaskStore(":memory:")
+    try:
+        _seed(store, title="small", status="READY_FOR_REVIEW", model="gpt-5", tokens=(8, 0, 0, 0, 0),
+              created=T_START, updated=T_END_OK)
+        report = build_cost_report(store, [])
+        assert report["all_in"]["list_price"]["per_mode"]["single"]["cost_per_accepted_all_in"] == 0.00001
+        monkeypatch.setattr(cost_report, "run_report", lambda **kwargs: report)
+        assert main(["--from-cache"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        for basis in ("list_price", "legacy"):
+            line, = [text for text in lines if text.split()[:2] == [basis, "single"]]
+            assert line.split()[-1] == "0.00001"
+        for basis in ("cash", "quota"):
+            line, = [text for text in lines if text.split()[:2] == [basis, "single"]]
+            assert line.split()[-1] == "n/a"
+    finally:
+        store._conn.close()
+
+
 def test_report_refuses_to_invent_magpie_numbers_without_usage():
     store = TaskStore(":memory:")
     _seed(store, title="ok", status="READY_FOR_REVIEW", created=T_START, updated=T_END_OK)

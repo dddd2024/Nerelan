@@ -621,15 +621,32 @@ def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return [*indexed.values(), *anonymous]
 
 
+def _can_price_credits(row: Mapping[str, Any]) -> bool:
+    """Rate samples require a real answering account and a usable denominator."""
+    provider = row.get("provider")
+    account = row.get("account_id") or row.get("provider_account")
+    if (not isinstance(provider, str) or not provider.strip() or unknown_session_provider(provider)
+            or not isinstance(account, str) or not account.strip()):
+        return False
+    # The runtime reader can present flat in/out fields. CSV rows retain
+    # missing counters and the version that distinguishes old padded zeros.
+    counts = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
+    core = {k: counts.get(k, counts.get(alias)) for k, alias in (("input", "in"), ("output", "out"))}
+    if not _reported_counters({"tokens": core, "normalization_version": row.get("normalization_version")}):
+        return False
+    return any(type(n) is int and n > 0 for n in (
+        core["input"], core["output"], counts.get("cache_read"), counts.get("cache_write")))
+
+
 def routing_usage_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """Give raw exports and reopened caches the same cost evidence."""
     result = []
     for row in _unique_rows(row for row in rows if isinstance(row, Mapping)):
         if row.get("usage_conflict") or row.get("token_conflict"):
             result.extend(dict(row, served_model=model) for model in sorted(rate_models(row)))
-        elif row.get("creator_id") and not row.get("account_id"):
-            # A creator-only report can still describe load. Do not use its
-            # credits to price the answering account or rank its model.
+        elif row.get("reported_credits") is not None and not _can_price_credits(row):
+            # Keep the source subtotal in reports and the observed load in
+            # rate limits. Only the routing view loses this price sample.
             result.append(dict(row, reported_credits=None))
         else:
             result.append(row)
@@ -649,7 +666,14 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
 
 
 def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
-    ordered = sorted(known, key=lambda key: str(known[key].get("rate_time") or known[key].get("time") or ""))
+    def recency(key: _RequestKey) -> tuple[float, bool]:
+        row = known[key]
+        # Exports mix UTC and local RFC3339 offsets. For a tie at the cap,
+        # prefer the response digest that can still corroborate a later log.
+        when = parse_time(row.get("rate_time") or row.get("time"))
+        return (when if when is not None else -math.inf, len(known) > limit and bool(row.get("response_ref")))
+
+    ordered = sorted(known, key=recency)
     kept = {key: known[key] for key in ordered[-limit:]}
     if len(kept) < len(known):
         # If trimming splits a confirmed pair, prefer the gateway record.
@@ -1094,45 +1118,20 @@ def reconcile_task_settlements(
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
     ``credit_debit``, ``list_price_estimate_usd``).
     """
-    from .usage_ledger import task_token_records
+    from .usage_ledger import _has_task_subtotal, task_usage_snapshot
     from ..model_access import pricing
 
     attempts = attempts_from_store(store, limit=limit)
     correlated = correlate_usage(magpie_rows, attempts, coverage_window=coverage_window)
-    ledger_by_task = {row["task_id"]: row for row in task_token_records(store, limit=limit)}
+    records, by_task = task_usage_snapshot(store, limit=limit, price_ids=tuple(correlated["attempts"]))
+    ledger_by_task = {row["task_id"]: row for row in records}
 
     settlements: dict[str, dict[str, Any]] = {}
     for task_id, entry in sorted(correlated["attempts"].items()):
         ledger = ledger_by_task.get(task_id)
         tokens = ledger.get("tokens") if ledger else None
-        obs_rows = store._conn.execute(
-            "SELECT model_id, source_kind, input_units, output_units, reasoning_units, "
-            "cache_read_units, cache_write_units FROM task_usage_observations "
-            "WHERE task_id=? AND (status='OBSERVED' OR (status='PARTIAL' AND source_kind='native_summary')) "
-            "AND input_units IS NOT NULL AND output_units IS NOT NULL ORDER BY rowid",
-            (task_id,),
-        ).fetchall()
-        list_est = None
-        if obs_rows:
-            total_usd = 0.0
-            all_priced = True
-            for obs in obs_rows:
-                model_name = obs["model_id"] or ""
-                extra_reason = 0 if obs["source_kind"] == "native_summary" else int(obs["reasoning_units"] or 0)
-                eq = pricing.equivalent_cost(model_name, {
-                    "input": int(obs["input_units"]),
-                    "cache_read": int(obs["cache_read_units"] or 0),
-                    "cache_write": int(obs["cache_write_units"] or 0),
-                    "output": int(obs["output_units"]) + extra_reason,
-                }) if model_name else {}
-                usd = eq.get("usd") if isinstance(eq, Mapping) else None
-                if usd is None:
-                    all_priced = False
-                    break
-                total_usd += float(usd)
-            if all_priced:
-                list_est = round(total_usd, 6)
-        elif ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
+        obs_rows, list_est = by_task.get(task_id, ([], None))
+        if not obs_rows and ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
             models = [m for m in (ledger.get("models") or ()) if isinstance(m, str) and m]
             if len(models) == 1:
                 eq = pricing.equivalent_cost(models[0], {
@@ -1151,7 +1150,20 @@ def reconcile_task_settlements(
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
         zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
                                           ("input", "cache_read", "cache_write", "output")))
-        covered = bool(entry.get("coverage_complete") and reqs and entry["recorded_request_tokens"]
+        # Event-only history can carry a positive CLI amount without any
+        # stored per-model observations. Zero counters cannot refute it.
+        fee_without_tokens = bool(ledger and (ledger.get("cli_reported_cost_usd") or 0) > 0
+                                  and not any((tokens or {}).values()))
+        if fee_without_tokens:
+            list_est = None
+        # This CSV join covers the executor's session only. A separate reviewer
+        # or an unresolved observation cannot be settled by its zero receipt.
+        # Native CLIs also use PARTIAL for an observed input/output pair
+        # missing an optional breakdown. The gateway can still report credits.
+        executor_only = all(r["role"] == "executor" and _has_task_subtotal(r)
+                            and not (zero_tokens and (r["cost_micro_units"] or 0) > 0) for r in obs_rows)
+        covered = bool(not fee_without_tokens and executor_only and entry.get("coverage_complete")
+                       and reqs and entry["recorded_request_tokens"]
                        and not (zero_tokens and entry["nonzero_request_tokens"])
                        and not correlated["ambiguous"] and not correlated["unattributed"])
         credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
