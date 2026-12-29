@@ -4,6 +4,27 @@ Nerelan helps people describe a change, try it in a separate workspace and keep 
 
 **接手开发**　先读 [AGENTS.md 工作规则](AGENTS.md)、[CURRENT.md 当前进度与下一步](CURRENT.md) 和 [PRODUCT.md 产品目标](PRODUCT.md)。查看进度无需启动服务。使用桌面应用请看下方快速入门。
 
+## No-key startup check (Windows)
+
+This is a startup-only check. Use a fresh, isolated Windows environment and checkout with no copied credentials, saved Nerelan state, inherited `REVERSE_AGENT_*` settings, active windows or remote/research jobs; a second checkout alone does not isolate the default data store.
+Install Git, Python 3.13+, Node.js 22.22.0+ with npm, and at least one of OpenCode, Codex CLI or Claude Code CLI on `PATH`. No API key, agent login or GitHub login is needed for this check.
+From the repository root in PowerShell, with ports 4173, 8765 and 8766 free:
+
+```powershell
+python -m pip install -e .
+npm --prefix frontend ci
+$env:REVERSE_AGENT_MODEL_CONTROL_LIVE = '0'
+$env:REVERSE_AGENT_ROUTING_PROBES = '0'
+.\dev-up.ps1 -OpenOnly -NoBrowser
+```
+
+Success: the launcher reports Model Control (`127.0.0.1:8765`), Task API (`127.0.0.1:8766`) and Frontend (`127.0.0.1:4173`); `http://127.0.0.1:8766/api/health` returns `{"ready":true}`.
+The launcher checks CLI readiness/login status and service health; no model inference is requested. Do not activate any execution window or run a task. Package installation may need network access. This verifies startup only, not model availability, quota or desktop delivery.
+For a failure, see `.platform_v1_runtime/devup.fail.log`, `combined-trusted-host.log` and `frontend-vite.log` in that directory. Do not stop another stack.
+Stop only this idle check with `.\dev-down.ps1` from the same checkout. Close this PowerShell session to discard the two environment overrides.
+
+For normal authenticated desktop use (Microsoft Edge), model binding and optional GitHub publication, follow [Quick start](#quick-start).
+
 ## Quick start
 
 1. Install the tools below. From the checkout in PowerShell, run
