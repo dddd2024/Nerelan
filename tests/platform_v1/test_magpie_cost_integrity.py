@@ -676,6 +676,7 @@ def test_unique_log_gateway_pair_is_one_call_across_refresh_and_restart(
     {"account_id": "other"}, {"session": "other"}, {"session": None}, {"served_model": "other"},
     {"rejected": True}, {"handed_on": True}, {"reported_cost_usd": 5}, {"source": "reported"},
     {"tokens": {"input": 10, "output": 999}},
+    {"billing_class": "payg"},
 ])
 def test_unconfirmed_response_alias_never_certifies_a_second_charge(tmp_path, zero_attempt, change):
     log, gateway = _codex_pair()

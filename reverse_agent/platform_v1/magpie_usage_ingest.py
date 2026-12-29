@@ -489,6 +489,11 @@ def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
             and request.get("billing_class") in ("subscription", "payg")
             and log["billing_class"] != request["billing_class"]):
         return False
+    # A subscription account on the log contradicts a key-paid gateway
+    # even when the log's supplier is unknown. A creator alone does not.
+    if (log.get("account_id") and log.get("billing_class") != "payg"
+            and request.get("billing_class") == "payg"):
+        return False
     if (log.get("provider") and not unknown_session_provider(log["provider"])
             and log["provider"] != request.get("provider")):
         return False
