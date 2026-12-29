@@ -749,3 +749,44 @@ def test_bound_credits_survive_a_native_summary_missing_optional_counters(execut
             assert uncertain["credit_debit"] is None and not uncertain["confirmed_zero"]
     finally:
         store._conn.close()
+
+
+@pytest.mark.parametrize("stored", ["event", "native", "gateway", "both"])
+def test_positive_claude_fee_without_usage_is_never_confirmed_free(tmp_path, stored):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    parser = ClaudeStreamJson()
+    parser.feed(b'{"type":"system","subtype":"init","session_id":"s"}\n'
+                b'{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.125,'
+                b'"modelUsage":{"claude-sonnet-5-5":{"inputTokens":0}},"usage":{"input_tokens":0,'
+                b'"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}\n')
+    turn = parser.finish()
+    assert turn.reported_cost_usd == 0.125 and turn.models == ["claude-sonnet-5-5"]
+    db = tmp_path / "cli.sqlite"
+    store = TaskStore(db)
+    task = _task(store, "binding", "claude_code", completed={
+        "agent_session_id": "s", "models": turn.models, "token_usage": turn.usage,
+        "cli_reported_cost_usd": turn.reported_cost_usd})
+    try:
+        for kind in {"event": (), "native": ("native_summary",), "gateway": ("magpie_measured",),
+                     "both": ("native_summary", "magpie_measured")}[stored]:
+            native = kind == "native_summary"
+            store.append_usage_observation(
+                task.id, observation_id=kind, execution_id=task.execution_id, role="executor",
+                model_id=turn.models[0], provider_id="anthropic", source_kind=kind, source_id=kind,
+                status="PARTIAL" if native else "OBSERVED", input_units=0, output_units=0,
+                cache_read_units=0, cache_write_units=0, reasoning_units=None if native else 0)
+    finally:
+        store._conn.close()
+    store = TaskStore(db)
+    try:
+        receipt, = parse_usage_csv(
+            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+            "2026-12-01T13:00:00Z,r1,anthropic,fixture,s,claude,claude-sonnet-5-5,0,0,0,0\n")
+        outcome = reconcile_task_settlements(store, [receipt], coverage_window=(0, 2e9))["tasks"][task.id]
+        assert outcome["reported_credits_subtotal"] == 0
+        assert not outcome["confirmed_zero"] and outcome["credit_debit"] is None
+        assert not outcome["attribution_complete"] and outcome["list_price_estimate_usd"] is None
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] is None
+    finally:
+        store._conn.close()

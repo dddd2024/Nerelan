@@ -188,11 +188,11 @@ def accounting_rows(rows: list[Any], completion: Mapping[str, Mapping[str, Any]]
             groups.setdefault(key, []).append(r)
         for group in groups.values():
             totals = [r for r in group if r["source_kind"] == summary and _has_task_subtotal(r)]
-            if (summary == "magpie_measured" and totals and totals[0]["role"] == "executor"
+            if (summary == "magpie_measured" and group[0]["role"] == "executor"
                     and not any(map(positive, group))
-                    and _positive_completion(totals[0], completion.get(totals[0]["task_id"], {}))):
-                # Several models can share an unallocated native total.
-                # No zero row in this group can displace that evidence.
+                    and _positive_completion(group[0], completion.get(group[0]["task_id"], {}))):
+                # Completion can be the only evidence of a CLI fee or of
+                # work across models, with or without a stored gateway row.
                 selected.extend(dict(r, status="UNKNOWN", cache_read_units=None) for r in group)
             elif not totals:
                 selected.extend(group)
@@ -476,9 +476,7 @@ def task_feedback_metrics(store: Any, task_id: str) -> dict[str, Any]:
             "SELECT task_id, execution_id, role, source_id, model_id, source_kind, status, cost_micro_units, "
             "input_units, cache_read_units, cache_write_units, "
             f"output_units, reasoning_units FROM task_usage_observations WHERE {where}", params).fetchall()
-        needs_completion = any(r["source_kind"] == "magpie_measured" for r in rows) or (
-            rows and all(r["role"] == "reviewer" for r in rows))
-        completion = _completions(conn, [task_id]) if needs_completion else {}
+        completion = _completions(conn, [task_id]) if rows else {}
         selected = accounting_rows(rows, completion)
         estimate, unknown = _observation_list_price(selected, completion.get(task_id, {}))
         metrics.update(observation_count=len(selected), unpriced_observations=unknown)

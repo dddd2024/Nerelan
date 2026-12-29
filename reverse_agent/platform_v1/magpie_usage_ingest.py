@@ -1150,13 +1150,20 @@ def reconcile_task_settlements(
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
         zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
                                           ("input", "cache_read", "cache_write", "output")))
+        # Event-only history can carry a positive CLI amount without any
+        # stored per-model observations. Zero counters cannot refute it.
+        fee_without_tokens = bool(ledger and (ledger.get("cli_reported_cost_usd") or 0) > 0
+                                  and not any((tokens or {}).values()))
+        if fee_without_tokens:
+            list_est = None
         # This CSV join covers the executor's session only. A separate reviewer
         # or an unresolved observation cannot be settled by its zero receipt.
         # Native CLIs also use PARTIAL for an observed input/output pair
         # missing an optional breakdown. The gateway can still report credits.
         executor_only = all(r["role"] == "executor" and _has_task_subtotal(r)
                             and not (zero_tokens and (r["cost_micro_units"] or 0) > 0) for r in obs_rows)
-        covered = bool(executor_only and entry.get("coverage_complete") and reqs and entry["recorded_request_tokens"]
+        covered = bool(not fee_without_tokens and executor_only and entry.get("coverage_complete")
+                       and reqs and entry["recorded_request_tokens"]
                        and not (zero_tokens and entry["nonzero_request_tokens"])
                        and not correlated["ambiguous"] and not correlated["unattributed"])
         credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
