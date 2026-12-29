@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from contextlib import contextmanager
+from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..model_access.magpie import magpie_enabled
@@ -464,11 +465,19 @@ def _record_usage_read(store: Any, task: Any, execution_id: str, local_dicts: Se
     unpriced_calls = int(totals.get("unpriced_calls") or 0)
     cost_usd = totals.get("cost_usd")
     if unpriced_calls == 0 and isinstance(cost_usd, (int, float)) and cost_usd >= 0:
-        cost_micro_units: int | None = int(round(float(cost_usd) * 1_000_000))
+        # This field is a signed SQLite integer. A positive amount smaller
+        # than its resolution cannot attest zero or justify a free claim.
+        micro = round(Decimal(str(cost_usd)) * 1_000_000)
+        cost_micro_units: int | None = micro if micro < 2**63 and (micro > 0 or cost_usd == 0) else None
     else:
         cost_micro_units = None
 
     obs_status = "OBSERVED" if all_tokens_present else "PARTIAL"
+    if (all_tokens_present and not any(totals[k] for k in token_keys)
+            and cost_micro_units is None and totals["has_positive_price"]):
+        # A later, rounded CSV zero cannot settle this contradictory receipt.
+        # Keep nonzero observed token totals usable regardless of price precision.
+        obs_status = "PARTIAL"
     served_models = sorted((correlated.get("served_models") or {}).keys())
     model_id = str(getattr(task, "binding_ref", "") or (served_models[0] if served_models else "magpie-measured"))
     accounts = sorted((correlated.get("accounts") or {}).keys())

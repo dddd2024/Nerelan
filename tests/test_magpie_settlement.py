@@ -11,6 +11,8 @@ shell or environment is touched; every input is a literal snapshot.
 
 import json
 
+import pytest
+
 from reverse_agent.model_access.magpie_usage import (
     correlate_task_usage, parse_usage_ledger,
 )
@@ -877,19 +879,58 @@ def test_known_reset_at_start_endpoint_refuses_without_order_proof():
     assert record["account_delta_credits"] is None
 
 
-def test_positive_raw_cost_rounded_to_zero_keeps_residual_unknown():
-    # Real parser -> correlator -> settlement: a positive raw amount (4e-7)
-    # rounds to cost_usd 0.0 after the six-decimal rounding, but that is an
-    # estimate, not verified zero task-credit consumption. Without a conversion
-    # the credit residual stays UNKNOWN, never promoted to an OBSERVED whole
-    # delta, while the supplied zero token buckets stay observed.
+@pytest.mark.parametrize("reverse", [True, False])
+def test_small_prices_survive_request_and_task_aggregation(reverse):
+    prices = [4e-7, 1e-7, 6e-7]
+    rows = ledger([usage_row(f"r{i}", "s", cost=c) for i, c in enumerate(prices)])
+    if reverse:
+        rows.reverse()
+    correlated = correlate_task_usage([], [*rows, *rows], sessions=["s"])
+    assert correlated["request_count"] == 3 and correlated["duplicate_rids_collapsed"] == 3
+    assert correlated["totals"]["cost_usd"] == 1.1e-6
+    tasks = [dict(task_id=str(i), account_ref="acct-1", coverage="identity_bound", requests=1,
+                  tokens=full_tokens(input=1), cost_usd=row["cost_usd"], priced=True) for i, row in enumerate(rows)]
+    record = reconcile_account_interval(snapshot(100, observed_at=T0), snapshot(95), task_usages=tasks,
+                                        credit_conversion=conversion(1_000_000))
+    assert record["dimensions"]["estimated_money"]["estimated_usd"] == 1.1e-6
+    assert record["unattributed_residual_credits"] == 3.9
+    assert record["dimensions"]["credit_reconciliation"]["completeness"] == "ESTIMATED"
+
+
+def test_tiny_account_difference_and_signed_residual_are_not_rounded_to_zero():
+    task = dict(task_id="t", account_ref="acct-1", coverage="identity_bound", requests=1,
+                tokens=full_tokens(input=10), cost_usd=8e-7, priced=True)
+    record = reconcile_account_interval(snapshot(10, observed_at=T0), snapshot(9.9999996),
+                                        task_usages=[task], credit_conversion=conversion())
+    assert record["account_delta_credits"] == 4e-7
+    assert record["unattributed_residual_credits"] == -4e-7
+    assert record["status"] == "PARTIAL"
+    assert record["dimensions"]["credit_reconciliation"]["completeness"] == "ESTIMATED"
+
+
+@pytest.mark.parametrize("cost,rate", [(1e308, 1.0), (1e-300, 1e-100), (1e200, 1e200)])
+def test_unrepresentable_estimate_cannot_be_reported_as_an_exact_zero(cost, rate):
+    tasks = [dict(task_id=str(i), account_ref="acct-1", coverage="identity_bound", requests=1,
+                  tokens=full_tokens(input=1), cost_usd=cost, priced=True) for i in range(2)]
+    record = reconcile_account_interval(snapshot(10, observed_at=T0), snapshot(10), task_usages=tasks,
+                                        credit_conversion=conversion(rate))
+    assert record["status"] == "PARTIAL" and record["reason"] == "unrepresentable_estimate"
+    assert record["unattributed_residual_credits"] is None
+    assert record["dimensions"]["credit_reconciliation"]["completeness"] == "UNKNOWN"
+    json.dumps(record, allow_nan=False)
+
+
+@pytest.mark.parametrize("raw_cost", [0.0, 4e-7])
+def test_zero_and_submicro_estimates_without_conversion_keep_residual_unknown(raw_cost):
+    # Preserve an explicit zero and a distinct positive estimate. Neither
+    # measures a debit in the provider's credit unit.
     before = snapshot(100.0, observed_at=T0)
     after = snapshot(94.0, observed_at=T1)
-    rows = ledger([{"rid": "r-0", "session": "s-0", "t": T0, "cost": 0.0000004,
+    rows = ledger([{"rid": "r-0", "session": "s-0", "t": T0, "cost": raw_cost,
                     "priced": True, "in": 10, "out": 1, "cache_read": 0,
                     "cache_write": 0, "cache_write_1h": 0, "reasoning": 0}])
     correlated = correlate_task_usage([], rows, sessions=("s-0",))
-    assert correlated["totals"]["cost_usd"] == 0.0
+    assert correlated["totals"]["cost_usd"] == raw_cost
     record = reconcile_account_interval(
         before, after,
         task_usages=[{"task_id": "t-1", "account_ref": "acct-1", "coverage": "identity_bound",
@@ -900,6 +941,7 @@ def test_positive_raw_cost_rounded_to_zero_keeps_residual_unknown():
     assert record["reason"] == "unknown_credit_conversion"
     assert record["unattributed_residual_credits"] is None
     assert record["dimensions"]["credit_reconciliation"]["completeness"] == "UNKNOWN"
+    assert record["dimensions"]["estimated_money"]["estimated_usd"] == raw_cost
     assert record["dimensions"]["task_token_usage"]["completeness"] == "OBSERVED"
     assert record["dimensions"]["task_token_usage"]["tokens"]["input"] == 10
     assert record["dimensions"]["account_balance_credits"]["completeness"] == "OBSERVED"
