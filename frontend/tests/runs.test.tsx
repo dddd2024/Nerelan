@@ -393,7 +393,7 @@ describe("Agent Runs page", () => {
     expect(screen.getByTestId(`run-activity-${edit.id}`)).toHaveTextContent("Edit attempt");
     expect(screen.getByTestId(`run-activity-${test.id}`)).toHaveTextContent("unit tests");
     expect(screen.getByTestId(`run-activity-${test.id}`)).toHaveTextContent("状态未知");
-    expect(screen.getByTestId(`run-state-${taskId}`)).toHaveTextContent(status === "FAILED" ? "终态失败" : "等待 Owner");
+    expect(screen.getByTestId(`run-state-${taskId}`)).toHaveTextContent(status === "FAILED" ? "终态失败" : "已中断");
     if (status === "FAILED") expect(screen.getByTestId(`run-failure-${taskId}`)).toHaveAttribute("title", "codex_timeout");
     expect(within(files).getByTestId(`run-files-empty-${taskId}`)).toHaveTextContent(
       "未记录到可展示的文件变更；是否修改工作区请核对关联任务。",

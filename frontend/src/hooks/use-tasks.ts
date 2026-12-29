@@ -162,7 +162,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     id: String(source.id ?? raw.id ?? ""),
     title: String(source.title ?? raw.title ?? ""),
     issueNumber: _issueNumber(source.issueNumber ?? source.issue_number ?? raw.issue_number),
-    state: normalizeTaskState(source.state ?? raw.status),
+    state: normalizeTaskState(source.state ?? raw.status, raw.backendStatus ?? raw.status),
     riskTier: _riskTier(source.riskTier ?? source.risk_tier ?? raw.risk_tier),
     updatedAt: String(source.updatedAt ?? raw.updated_at ?? ""),
     blocker: (String(source.blocker ?? raw.failure_detail ?? "") ||

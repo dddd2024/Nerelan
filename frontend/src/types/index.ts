@@ -15,6 +15,9 @@ export type RiskTier = "R0" | "R1" | "R2" | "R3" | "UNKNOWN";
 export type RunState =
   | "READY_FOR_HUMAN"
   | "RUNNING"
+  | "QUEUED"
+  | "INTERRUPTED"
+  | "CANCELLED"
   | "QUOTA_WAIT"
   | "BLOCKED_EXTERNAL"
   | "REWORK_REQUIRED"

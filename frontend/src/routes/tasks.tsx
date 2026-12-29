@@ -6,7 +6,7 @@ import { ProjectVersions } from "@/components/project-versions";
 import { useTasks } from "@/hooks/use-tasks";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { diskHoldLine } from "@/lib/disk-status";
-import { QUOTA_WAIT_REFRESH_MS } from "@/lib/task-client";
+import { WAITING_TASK_REFRESH_MS } from "@/lib/task-client";
 import { TaskInbox } from "@/components/task-inbox";
 import { PageHeader, PageSurface } from "@/components/page-header";
 import { taskCopy } from "@/lib/ui-locale";
@@ -28,13 +28,13 @@ export function TasksPage() {
     [data, repository],
   );
   const refreshMs = filtered?.some((task) => task.state === "RUNNING") ? TASK_LIST_REFRESH_INTERVAL_MS
-    : filtered?.some((task) => task.state === "QUOTA_WAIT") ? QUOTA_WAIT_REFRESH_MS : 0;
+    : filtered?.some((task) => task.state === "QUOTA_WAIT" || task.state === "QUEUED") ? WAITING_TASK_REFRESH_MS : 0;
 
   useEffect(() => {
     if (!refreshMs) return;
 
     const intervalId = window.setInterval(() => {
-      if (refreshMs === QUOTA_WAIT_REFRESH_MS && document.hidden) return;
+      if (refreshMs === WAITING_TASK_REFRESH_MS && document.hidden) return;
       void refetch().catch(() => undefined);
     }, refreshMs);
 

@@ -6,6 +6,7 @@ import { resetDefaultModelControlClientForTests } from "@/lib/model-control-clie
 import { renderWithProviders } from "./test-utils";
 import { useCreateTask, useTasks } from "@/hooks/use-tasks";
 import { useTask } from "@/hooks/use-task";
+import { TasksPage } from "@/routes/tasks";
 
 const FAKE_REPOS = [
   {
@@ -66,6 +67,39 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     for (const row of [result.current.list?.[0], result.current.detail]) {
       expect(row).toMatchObject({ state: "QUOTA_WAIT", blocker: "quota_paused", nextAction });
     }
+  });
+
+  it("keeps interrupted and cancelled rows out of the automatic dispatch queue", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const tasks = ["QUEUED", "INTERRUPTED", "CANCELLED", "FAILED"].map((status, i) => ({
+      id: status, title: "Task " + i, status, updated_at: "2026-08-01T00:00:00Z",
+      frontend_task: {
+        id: status, state: i < 2 ? "WAITING_FOR_OWNER" : "FAILED_TERMINAL",
+        nextAction: status === "FAILED" ? "" : "Waiting for executor dispatch",
+      },
+    }));
+    const methods: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      methods.push(init?.method ?? "GET");
+      return Response.json(String(url).endsWith("/api/tasks") ? { tasks } : {});
+    }));
+    renderWithProviders(<TasksPage />);
+    const queue = await screen.findByTestId("section-queued");
+    const queued = screen.getByTestId("task-card-QUEUED");
+    expect(queue).toContainElement(queued);
+    expect(queued).toHaveTextContent("排队中");
+    expect(queued).toHaveTextContent("等待系统安排执行，无需重复提交");
+    expect(queued).not.toHaveTextContent("等待 Owner");
+    const interrupted = screen.getByTestId("task-card-INTERRUPTED");
+    expect(queue).not.toContainElement(interrupted);
+    expect(interrupted).toHaveTextContent("已中断");
+    expect(interrupted).toHaveTextContent("确认能否恢复");
+    expect(interrupted).not.toHaveTextContent(/排队中|等待 Owner/);
+    expect(screen.getByTestId("task-card-CANCELLED")).toHaveTextContent("已取消");
+    expect(screen.getByTestId("task-card-CANCELLED")).not.toHaveTextContent("等待系统安排");
+    expect(queue).not.toContainElement(screen.getByTestId("task-card-CANCELLED"));
+    expect(screen.getByTestId("task-card-FAILED")).toHaveTextContent("终态失败");
+    expect(methods.every(method => method === "GET")).toBe(true);
   });
 
   it("rechecks a paused detail while visible and stops after the authoritative result", async () => {
