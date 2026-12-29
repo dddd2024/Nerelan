@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from ..model_access.magpie_usage import unknown_session_provider
+from ..model_access.quota_forecast import parse_time
 
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
@@ -334,6 +335,40 @@ def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
     return dict(row, usage_conflict=True, reported_credits=None, reported_cost_usd=None, billing_class="unknown")
 
 
+def rate_pressure_tokens(row: Mapping[str, Any]) -> int:
+    """One call's conservative TPM load. This is not a measured token receipt."""
+    tokens = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
+    total = 0
+    for field in _TOKEN_COLUMNS:
+        value = tokens.get(field)
+        if field not in tokens and field in {"input", "output"}:
+            value = tokens.get("in" if field == "input" else "out")
+        if (type(value) is int or type(value) is float and math.isfinite(value)) and value > 0:
+            total += int(value)
+    peak = row.get("rate_pressure_tokens") if row.get("token_conflict") else None
+    return max(total, peak) if type(peak) is int else total
+
+
+def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, Any]:
+    left, right = a.get("tokens"), b.get("tokens")
+    if left == right and not (a.get("token_conflict") or b.get("token_conflict")):
+        return a if not b.get("usage_conflict") and _same_charge(a, b) else _conflict(a)
+    # A disagreeing counter has no verified value. Keep the largest whole
+    # observation for rate limits only, never the sum or a per-field maximum.
+    result = _conflict(a)
+    # Do not age a disputed call out of the live rate window based on which
+    # export happened to arrive first.
+    later = parse_time(b.get("time"))
+    prior = parse_time(a.get("time"))
+    if later is not None and (prior is None or later > prior):
+        result["time"] = b["time"]
+    left = left if isinstance(left, Mapping) else {}
+    right = right if isinstance(right, Mapping) else {}
+    result.update(token_conflict=True, rate_pressure_tokens=max(rate_pressure_tokens(a), rate_pressure_tokens(b)),
+                  tokens={k: left.get(k) if left.get(k) == right.get(k) else None for k in _TOKEN_COLUMNS})
+    return result
+
+
 def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False) -> tuple[
         dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
     """Use the same identity for cache overlap and per-task reconciliation."""
@@ -352,10 +387,10 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             anonymous.append(row)
             continue
         previous = indexed.setdefault(key, row)
-        if previous is not row and (row.get("usage_conflict") or not _same_charge(previous, row)):
+        if previous is not row:
             # An overlapping export is not an ordered correction stream.
             # A disagreement must survive cache reopen in either input order.
-            indexed[key] = _conflict(previous)
+            indexed[key] = _combine_copies(previous, row)
 
     kinds = {kind for kind, _ in indexed}
     if "legacy" not in kinds and (for_storage or not {"response", "local"} <= kinds):
@@ -393,6 +428,11 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
 def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     indexed, anonymous = _index_requests(rows)
     return [*indexed.values(), *anonymous]
+
+
+def routing_usage_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Give raw exports and reopened caches the same cost evidence."""
+    return _unique_rows(row for row in rows if isinstance(row, Mapping))
 
 
 def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,

@@ -495,14 +495,20 @@ def observed_credit_multipliers(
     derives per-namespace relative multipliers automatically when >= 2 models in the
     same namespace report positive credits, unless an explicit baseline is supplied.
     """
+    from ..model_access.magpie_usage import unknown_session_provider
+    from .magpie_usage_ingest import routing_usage_rows
+
+    conflicts = set()
     acc: dict[str, dict[str, float]] = {}
-    for row in usage_rows or ():
-        if not isinstance(row, Mapping):
-            continue
+    for row in routing_usage_rows(usage_rows or ()):
         served = str(row.get("served_model") or row.get("served") or row.get("asked_model") or row.get("model") or "").strip().lower()
         if "/" not in served:
             continue
         bucket = acc.setdefault(served, {"samples": 0.0, "credit_samples": 0.0, "tokens": 0.0, "credits": 0.0, "explicit_sum": 0.0, "explicit_n": 0.0})
+        if row.get("token_conflict"):
+            conflicts.add(served)
+        if row.get("usage_conflict") or unknown_session_provider(row.get("provider")):
+            continue
         bucket["samples"] += 1.0
         tokens = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
         tok_total = 0.0
@@ -554,6 +560,7 @@ def observed_credit_multipliers(
             "credit_samples": info["credit_samples"],
             "credits_per_1m": cp1m,
             "multiplier": mult,
+            **({"token_conflict": True} if key in conflicts else {}),
         }
     return out
 
@@ -583,6 +590,9 @@ def resolve_credit_multiplier(
             "samples": samples,
             "credits_per_1m": obs_cp1m,
         }
+    if obs.get("token_conflict"):
+        return {"configured": None, "observed": None, "effective": None, "source": "unknown",
+                "discrepancy_ratio": None, "samples": samples, "credits_per_1m": None, "token_conflict": True}
     if obs_mult is not None and samples >= 1:
         return {
             "configured": None,

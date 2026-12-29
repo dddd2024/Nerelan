@@ -1573,6 +1573,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
         window_seconds: float = 60.0,
         now: float | None = None,
     ) -> tuple[dict[str, int], dict[str, int]]:
+        from .magpie_usage_ingest import rate_pressure_tokens
         from .routing_inputs import pool_key_for_upstream
         has_rate_caps = any(
             isinstance(cfg, Mapping) and (
@@ -1605,17 +1606,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
             if not key:
                 continue
             rpm[key] = rpm.get(key, 0) + 1
-            tokens = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
-            tok = 0
-            for field in ("input", "in", "cache_read", "cache_write", "output", "out", "reasoning"):
-                if field == "in" and "input" in tokens:
-                    continue
-                if field == "out" and "output" in tokens:
-                    continue
-                val = tokens.get(field)
-                if type(val) in (int, float) and val > 0:
-                    tok += int(val)
-            tpm[key] = tpm.get(key, 0) + tok
+            tpm[key] = tpm.get(key, 0) + rate_pressure_tokens(row)
         live_entries = getattr(self, "_live_pool_dispatches", None)
         if live_entries:
             lock = getattr(self, "_live_pool_lock", None) or nullcontext()

@@ -286,11 +286,12 @@ def _telemetry_by_member(
     verification_max_age_seconds: float = _VERIFICATION_MAX_AGE_SECONDS,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate observed prompt-cache, success, and credit rate; missing stays None."""
+    from ..model_access.magpie_usage import unknown_session_provider
+    from .magpie_usage_ingest import routing_usage_rows
+
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     acc: dict[str, dict[str, float]] = {}
-    for row in usage_rows:
-        if not isinstance(row, Mapping):
-            continue
+    for row in routing_usage_rows(usage_rows):
         served = str(
             row.get("served_model") or row.get("served")
             or row.get("asked_model") or row.get("model") or ""
@@ -310,6 +311,10 @@ def _telemetry_by_member(
             "credit_tokens": 0.0,
             "credit_samples": 0.0,
         })
+        if row.get("token_conflict"):
+            stats["token_conflict"] = 1
+        if row.get("usage_conflict"):
+            continue
         stats["requests"] += 1.0
         status = row.get("status")
         failed = bool(row.get("rejected")) or (isinstance(status, (int, float)) and status >= 400)
@@ -331,7 +336,7 @@ def _telemetry_by_member(
                 prompt_tok += float(val)
         out_val = tokens.get("output", row.get("out"))
         out_tok = float(out_val) if isinstance(out_val, (int, float)) and not isinstance(out_val, bool) and out_val >= 0 else 0.0
-        cred = row.get("reported_credits")
+        cred = None if unknown_session_provider(row.get("provider")) else row.get("reported_credits")
         if isinstance(cred, (int, float)) and not isinstance(cred, bool) and math.isfinite(cred) and cred >= 0:
             stats["credit_samples"] += 1.0
             stats["credits"] += float(cred)
@@ -356,6 +361,7 @@ def _telemetry_by_member(
             "recent_success_rate": round(stats["recent_ok"] / recent_req, 6) if recent_req > 0 else None,
             "credits_per_1m": credits_per_1m,
             "credit_samples": int(stats["credit_samples"]),
+            **({"token_conflict": True} if stats.get("token_conflict") else {}),
         }
     return metrics
 
@@ -520,6 +526,8 @@ def plan_group_sync(
             cp1m = t.get("credits_per_1m")
             if _is_unmetered_free_provider(prov):
                 cost_penalty = 0.0
+            elif t.get("token_conflict"):
+                cost_penalty = 1.5  # Existing ceiling, not an inferred price.
             elif isinstance(cp1m, (int, float)):
                 cost_penalty = min(1.5, math.log1p(float(cp1m) / 100.0) * 0.22)
             else:

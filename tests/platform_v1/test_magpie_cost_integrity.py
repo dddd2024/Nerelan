@@ -444,3 +444,48 @@ def test_window_conflict_is_checked_before_cache_eviction_and_doctor_never_write
     assert observed == snapshot
     assert report["facts"]["totals"]["unknown_cost"] == 1
     assert read_cache(path) == [newer]
+
+
+@pytest.mark.parametrize("rid", ["", "request-1"])
+@pytest.mark.parametrize("split", [False, True])
+def test_inconsistent_tokens_are_not_first_writer_wins(tmp_path, zero_attempt, rid, split):
+    _, settle = zero_attempt
+    rows = [dict(_native("resp_token", rid=rid, output=n), provider="openai", account_id="acct_x",
+                 billing_class="subscription", reported_credits=2) for n in (2, 800)]
+    expected = None
+    for i, order in enumerate((rows, rows[::-1])):
+        path = tmp_path / f"{i}.jsonl"
+        if split:
+            assert merge_into_cache(order[:1], path=path) == 1
+            assert merge_into_cache(order[1:], path=path) == 0
+        else:
+            assert merge_into_cache(order, path=path) == 1
+        before = path.read_bytes()
+        assert merge_into_cache(reversed(order), path=path) == 0
+        assert path.read_bytes() == before
+        stored, = read_cache(path)
+        assert stored["tokens"]["output"] is None
+        assert stored["usage_conflict"] and stored["token_conflict"]
+        assert stored["rate_pressure_tokens"] == 800
+        if expected is not None:
+            assert stored == expected
+        expected = stored
+        for data in (order, read_cache(path)):
+            summary = cost_facts(data)["totals"]
+            assert summary["requests"] == summary["unknown_cost"] == 1
+            assert summary["reported_credits_total"] is None
+            result = settle(data)
+            assert not result["attribution_complete"] and not result["confirmed_zero"]
+            assert result["credit_debit"] is None
+
+
+def test_token_splits_do_not_manufacture_a_total_or_reduce_rate_pressure(tmp_path):
+    row = _native("resp_pressure")
+    path = tmp_path / "rates.jsonl"
+    rows = [dict(row, tokens=dict(row["tokens"], input=x, output=y))
+            for x, y in [(100, 2), (1, 90), (10, 110)]]
+    for r in rows:
+        merge_into_cache([r], path=path)
+    conflict, = read_cache(path)
+    assert conflict["tokens"]["input"] is conflict["tokens"]["output"] is None
+    assert conflict["rate_pressure_tokens"] == 120

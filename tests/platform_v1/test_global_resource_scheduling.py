@@ -47,6 +47,74 @@ def test_physical_pool_max_in_flight_spreads_work_and_blocks_when_saturated() ->
     assert isinstance(exc_info.value.decision.get("retry_at"), float)
 
 
+@pytest.mark.parametrize("outputs", [(5, 999), (999, 5)])
+def test_conflicting_response_never_improves_rate_or_cost(tmp_path, monkeypatch, outputs):
+    from reverse_agent.platform_v1.group_sync import _telemetry_by_member
+    from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv, read_cache
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers, resolve_credit_multiplier
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    model = "workbuddy/kimi-k3"
+    stamp = "2026-11-04T12:00:00Z"
+    header = "time,agent,source,provider,served_model,session,session_account,input_tokens,output_tokens,credits,response_id,cost_usd\n"
+    rows = parse_usage_csv(header + "".join(
+        f"{stamp},codex,log,openai,{model},s,acct,1,{n},2,resp_pressure,0.1\n" for n in outputs))
+    rows[outputs.index(5)]["time"] = "2026-11-04T11:58:00Z"
+    path = tmp_path / "rates.jsonl"
+    host = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
+    for row in rows:
+        merge_into_cache([row], path=path)
+    rates = host._recent_pool_rates({"workbuddy": {"tpm_limit": 800}}, now=datetime.fromisoformat(stamp).timestamp())
+    assert rates == ({"workbuddy": 1}, {"workbuddy": 1000})
+    current = read_cache(path)
+    for data in (rows, current):
+        observed = observed_credit_multipliers(data, baseline_credits_per_1m=100)
+        assert observed[model]["credits_per_1m"] is None
+        assert observed[model]["credit_samples"] == 0
+        tel = _telemetry_by_member(data)[model]
+        assert tel["credits_per_1m"] is None and tel["cache_hit_rate"] is None
+        info = resolve_credit_multiplier({"model_id": model}, {}, observed_multipliers=observed)
+        assert info["effective"] is None
+        explicit = resolve_credit_multiplier(
+            {"model_id": model}, {"models": {model: {"credit_multiplier": 1.0}}},
+            observed_multipliers=observed)
+        assert explicit["effective"] == 1.0 and explicit["source"] == "configured"
+
+        def penalty(mult_info):
+            chosen = select_model(
+                [candidate("wb", model, cost="subscription", credit_multiplier_info=mult_info)],
+                difficulty=3, kind="code", capability_table={model: {"tiers": {"code": 4}}}, allow_paid=True,
+                profiles={"wb": {"task_buckets": {"code:4": {"attempts": 3, "success_rate": 1.0}}}})
+            score = chosen["candidates"][0]["score_breakdown"]
+            return score["credit_cost_penalty"] + score["credit_cost_uncertainty_penalty"]
+
+        assert penalty(info) >= penalty({"source": "observed", "effective": 20})
+        assert penalty(explicit) == 0
+
+
+def test_conflict_cannot_earn_a_cache_or_credit_discount_in_group_order():
+    from reverse_agent.platform_v1.group_sync import plan_group_sync
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers
+
+    models = {"data": [{"id": f"{p}/glm-5.3"} for p in ("workbuddy", "raccoon")]}
+    quotas = {"accounts": [{"provider": p, "state": "FRESH",
+                            "windows": [{"name": "Credits", "remaining_percent": 70.0}]}
+                           for p in ("workbuddy", "raccoon")]}
+    a, b = parse_usage_csv(
+        "time,agent,source,provider,served_model,session,cache_read_tokens,credits,response_id,cost_usd\n"
+        + "".join(f"2026-11-04T12:00:00Z,codex,log,openai,raccoon/glm-5.3,s,{n},1,resp_same,0.1\n"
+                  for n in (1, 1000000)))
+    normal = dict(a, served_model="workbuddy/glm-5.3", response_ref="other",
+                  tokens={"input": 1000}, reported_credits=10)
+    for data in ([a, b, normal], [b, a, normal]):
+        group = plan_group_sync(models, quotas, data)["groups"]["group/nerelan-glm-5-3"]
+        assert group["members"][0] == "workbuddy/glm-5.3"
+    placeholder = dict(normal, provider="session-unknown")
+    assert observed_credit_multipliers([placeholder])["workbuddy/glm-5.3"]["credit_samples"] == 0
+
+
 def test_real_credit_multiplier_ranks_lower_burn_route_first() -> None:
     cheap = candidate("wb-low", "workbuddy/kimi-k3", cost="subscription", credit_multiplier=1.0)
     expensive = candidate("wb-high", "workbuddy/claude-sonnet-4-6", cost="subscription", credit_multiplier=5.0)
