@@ -30,9 +30,9 @@ def test_timeline_strings_attempts_in_order_with_their_reasons(case):
                     metadata={"execution_id": task.execution_id, "workspace": str(root)})
     store.add_event(task.id, event_type="EXECUTOR_PROGRESS", title="OpenCode", description="read README.md",
                     metadata={"activity_kind": "READ", "role": "executor"})
-    store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="OpenCode stalled",
-                    description="OpenCode CLI wrote nothing for too long (often a provider 429 it waits out)",
-                    metadata={"failure_classification": "executor_stalled", "role": "executor"})
+    stalled = store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="OpenCode stalled",
+                              description="OpenCode CLI wrote nothing for too long (often a provider 429 it waits out)",
+                              metadata={"failure_classification": "executor_stalled", "role": "executor"})
     store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Executor action evidence", description="step_start")
     store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification='provider_overloaded', "
                         "failure_detail='overloaded', updated_at='2000-01-01T00:00:00Z' WHERE id=?", (task.id,))
@@ -49,6 +49,8 @@ def test_timeline_strings_attempts_in_order_with_their_reasons(case):
     assert (first["index"], first["task_id"], first["status"]) == (1, task.id, "FAILED")
     assert first["failure"]["classification"] == "provider_overloaded"
     assert first["failure"]["message"].startswith("OpenCode stalled")
+    assert first["failure"]["event_id"] == stalled.id
+    assert any(e["id"] == stalled.id and e["category"] == "BLOCKED" for e in first["events"])
     descriptions = [e["description"] for e in first["events"]]
     assert "read README.md" in descriptions
     assert any("provider 429" in d for d in descriptions)
@@ -56,6 +58,53 @@ def test_timeline_strings_attempts_in_order_with_their_reasons(case):
     assert first["live"] is None  # history is never live
     assert second["task_id"] == retry_id and second["live"] is not None
     assert [e["description"] for e in second["events"] if e["description"]] == ["edit README.md"]
+
+
+def test_current_failure_reason_uses_the_exact_latest_public_reason_event(case):
+    _, _, store, control, service, goal, _, task = case
+    earlier = store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Executor failed",
+                              description="missing a column", metadata={"failure_classification": "failed"})
+    latest = store.add_event(task.id, event_type="VALIDATED", title="Validation failed",
+                             description="failure_classification=failed", metadata={"failure_classification": "failed"})
+    store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Executor action evidence", description="tool_use")
+    store.add_event(task.id, event_type="EXECUTOR_PROGRESS", title="OpenCode", description="last progress")
+    # Event order is insertion sequence, not an executor-supplied timestamp.
+    earlier_time, latest_time = "2000-01-02T00:00:00Z", "2000-01-01T00:00:00Z"
+    store._conn.execute("UPDATE task_events SET timestamp=? WHERE id=?", (earlier_time, earlier.id))
+    store._conn.execute("UPDATE task_events SET timestamp=? WHERE id=?", (latest_time, latest.id))
+    store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification='failed', failure_detail='x' WHERE id=?",
+                        (task.id,))
+    store._conn.commit()
+
+    snapshot = service.timeline_snapshot(goal.id)
+    [link] = snapshot["task_links"]
+    assert link["failure"] == {"classification": "failed", "detail": "x",
+                               "message": "Validation failed: failure_classification=failed", "event_id": latest.id}
+    timeline = RunReadModel(store=store, control_store=control).goal_timeline(snapshot)
+    [step] = timeline["steps"]
+    [attempt] = step["attempts"]
+    assert attempt["failure"]["event_id"] == latest.id
+    assert [(e["id"], e["timestamp"]) for e in attempt["events"] if e["id"] in {earlier.id, latest.id}] == [
+        (earlier.id, earlier_time), (latest.id, latest_time),
+    ]
+
+    # A clipped, redacted or whitespace-normalized public ID cannot prove identity.
+    clipped = "event-" + "a" * 128
+    prior_id = latest.id
+    for raw_id, projected_id in [(clipped, clipped[:128]), ("event-api_key-example", ""),
+                                 (f" {latest.id} ", latest.id)]:
+        store._conn.execute("UPDATE task_events SET id=? WHERE id=?", (raw_id, prior_id))
+        store._conn.commit()
+        snapshot = service.timeline_snapshot(goal.id)
+        [link] = snapshot["task_links"]
+        assert link["failure"] == {"classification": "failed", "detail": "x",
+                                   "message": "Validation failed: failure_classification=failed"}
+        [step] = RunReadModel(store=store, control_store=control).goal_timeline(snapshot)["steps"]
+        [attempt] = step["attempts"]
+        assert attempt["failure"] == link["failure"]
+        validation = next(e for e in reversed(attempt["events"]) if e["type"] == "VALIDATED")
+        assert validation["id"] == projected_id
+        prior_id = raw_id
 
 
 def test_timeline_endpoint_serves_the_goal_and_404s_unknown(task_server):

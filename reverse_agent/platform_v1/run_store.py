@@ -1278,13 +1278,13 @@ class TaskStore(TaskStoreDurableMixin):
         return True
 
     def latest_events(self, task_id: str, *, limit: int = 1,
-                      types: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                      types: tuple[str, ...] = (), include_id: bool = False) -> list[dict[str, Any]]:
         """Newest public events first, without the bulk per-action evidence rows.
 
         One indexed query, so a polled goal response never loads a task's
-        whole event history.
+        whole event history. Include the existing event id only on request.
         """
-        sql = ("SELECT type, title, description, timestamp FROM task_events "
+        sql = ("SELECT type, title, description, timestamp, id FROM task_events "
                "WHERE task_id = ? AND title != 'Executor action evidence'")
         params: list[Any] = [task_id]
         if types:
@@ -1295,7 +1295,7 @@ class TaskStore(TaskStoreDurableMixin):
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [{"type": row[0], "title": row[1], "description": (row[2] or "")[:400],
-                 "timestamp": row[3]} for row in rows]
+                 "timestamp": row[3], **({"id": row[4]} if include_id else {})} for row in rows]
 
     def public_events(self, task_id: str, *, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
         """Newest public events in time order, and how many public events exist.

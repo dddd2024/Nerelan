@@ -53,6 +53,82 @@ def test_held_task_moves_once_to_a_model_meeting_the_task_floor(monkeypatch):
     assert goals.escalate_failed_tasks(goal.id) == ()
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_preclaim_hold_preserves_owner_retry_choice_after_reopen(monkeypatch, tmp_path, explicit):
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from test_model_router import candidate, choose
+
+    db = str(tmp_path / "retry.sqlite")
+    monkeypatch.setattr("test_agent_escalation.TaskStore", lambda _: TaskStore(db))
+    store, control, goals, goal = _launched(monkeypatch, role="coder")
+    original = _link(control, goal.id, "T001")["task_id"]
+    _fail(store, original)
+    control.refresh_goal_status(goal.id)
+    a, b = "retry-a", "retry-b"
+    pool = {a, b}
+    calls = []
+
+    def resolve(plan_task, *, goal, quota_held_binding="", quota_preferred_tier=0, **kwargs):
+        calls.append((goal.binding_ref, quota_held_binding))
+        return choose(
+            [candidate(a, "kimi-k3"), candidate(b, "deepseek-v4-pro", "subscription")],
+            difficulty=plan_task.difficulty, kind=plan_task.kind, role=plan_task.agent_role,
+            pin=goal.binding_ref, window_pool=pool, exploration_draw=1.0,
+            quota_held_binding=quota_held_binding, quota_preferred_tier=quota_preferred_tier,
+        )
+
+    goals.task_resolver = resolve
+    monkeypatch.setattr(goals, "_owner_window_pool", lambda *_: tuple(
+        {"binding_ref": ref, "model_id": model}
+        for ref, model in ((a, "kimi-k3"), (b, "deepseek-v4-pro"))))
+    result = goals.owner_retry(goal.id, "T001", expected_revision=goal.revision,
+                               binding_ref=a if explicit else "")
+    retry_id = result["to_task_id"]
+    assert calls == [(a if explicit else "", "")]
+    assert store.get_task(retry_id).binding_ref == a
+    assert control.get_goal(goal.id).binding_ref == ""
+    # Record only the claim-time quota hold. _hold() would overwrite the task and
+    # append new selection evidence instead of preserving the actual owner_retry receipt.
+    store._conn.execute(
+        "INSERT INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,"
+        "small_task,safety_buffer,verdict_json) VALUES (?,?,?,?,?,?,?,?)",
+        (retry_id, a, "acct", "{}", "{}", 0, 10,
+         json.dumps({"decision": "quota_wait", "reason": "quota_capacity", "until": "2026-10-21T09:16:37Z"})))
+    store._conn.close()
+
+    # Restore both host service and DB connection; an in-memory flag cannot pass.
+    store = TaskStore(db)
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control, task_resolver=resolve)
+    calls.clear()
+    try:
+        moved = goals.reroute_quota_held(goal.id)
+        task = store.get_task(retry_id)
+        assert _link(control, goal.id, "T001")["task_id"] == retry_id
+        assert task.status == "QUEUED"
+        if explicit:
+            assert moved == () and calls == []
+            assert control.explicit_owner_retry_binding(retry_id) == a
+            assert task.binding_ref == a and control.quota_hold(retry_id)
+            for require_hold in (True, False):
+                assert not control.reroute_held_task(
+                    retry_id, expected_binding=a, binding_ref=b, executor_kind="opencode",
+                    branch="", selection={}, require_hold=require_hold)
+            assert store.get_task(retry_id).binding_ref == a and control.quota_hold(retry_id)
+        else:
+            assert calls == [("", a)]
+            assert control.explicit_owner_retry_binding(retry_id) == ""
+            assert len(moved) == 1 and moved[0]["task_id"] == retry_id
+            assert task.binding_ref == b and control.quota_hold(retry_id) is None
+        assert store._conn.execute(
+            "SELECT COUNT(*) FROM platform_coordinator_claims WHERE task_id=?", (retry_id,)).fetchone()[0] == 0
+        assert len(control.list_task_escalations(goal.id)) == 1
+    finally:
+        store._conn.close()
+
+
 @pytest.mark.parametrize("choice", [
     dict(ALTERNATIVE, binding_ref="codex-bind"),                                 # only the held model
     dict(ALTERNATIVE, tier=2),                                                    # below the task floor
