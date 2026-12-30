@@ -259,6 +259,8 @@ export interface PlatformTaskFailure {
   detail: string;
   /** The host's own last explanation, e.g. "OpenCode stalled: ...". */
   message: string;
+  /** Exact public event identity for that explanation, when available. */
+  event_id?: string;
 }
 
 export interface PlatformTaskAttempt {

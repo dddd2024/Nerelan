@@ -96,6 +96,11 @@ def _safe_text(value: Any, *, limit: int = _MAX_TEXT) -> str:
     return value[:limit]
 
 
+def public_event_id(value: Any) -> str:
+    """The bounded identifier exposed on public activity rows."""
+    return _safe_text(value, limit=128)
+
+
 def _safe_prose(value: Any, *, limit: int) -> str:
     """Agent and host sentences: secrets are masked, ordinary words are kept.
 
@@ -430,7 +435,7 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
         "exit_code": exit_code,
     } if command else None
     return {
-        "id": _safe_text(event.get("id"), limit=128),
+        "id": public_event_id(event.get("id")),
         "task_id": _safe_text(event.get("task_id", getattr(task, "id", "")), limit=128),
         "type": event_type,
         "timestamp": _time_text(event.get("timestamp")),

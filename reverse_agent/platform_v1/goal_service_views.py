@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
+from .run_read_model import public_event_id
+
 
 def _gs() -> Any:
     from . import goal_service as gs
@@ -139,14 +141,20 @@ class GoalViewsMixin:
         """Why a finished task stopped: its class plus the host's own last explanation."""
         if task.status not in _gs()._STOPPED_TASK_STATUSES:
             return None
-        reason = self.store.latest_events(task.id, types=_gs()._FAILURE_EVENT_TYPES)
+        reason = self.store.latest_events(task.id, types=_gs()._FAILURE_EVENT_TYPES, include_id=True)
         message = ""
         if reason:
             message = reason[0]["title"]
             if reason[0]["description"]:
                 message += ": " + reason[0]["description"]
-        return {"classification": task.failure_classification or "",
-                "detail": (task.failure_detail or "")[:400], "message": message[:400]}
+        failure = {"classification": task.failure_classification or "",
+                   "detail": (task.failure_detail or "")[:400], "message": message[:400]}
+        if reason:
+            event_id = public_event_id(reason[0]["id"])
+            # A redacted or truncated identifier cannot prove event identity.
+            if event_id and event_id == reason[0]["id"]:
+                failure["event_id"] = event_id
+        return failure
 
     def _attempt_history(self, task: Any, plan_task_id: str,
                          history: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

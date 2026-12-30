@@ -21,11 +21,12 @@ const GOAL_ID = "goal-demo-platform";
 
 function makeWrapper() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: 0 } } });
-  return ({ children }: { children: ReactNode }) => (
+  const Wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`/?goal=${GOAL_ID}`]}>{children}</MemoryRouter>
     </QueryClientProvider>
   );
+  return Wrapper;
 }
 
 const secondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1_000).toISOString();
@@ -351,6 +352,25 @@ describe("GoalThread attempts", () => {
     expect(screen.getByTestId("goal-panel-step-T001")).toHaveTextContent("3 次");
     expect(screen.getByTestId("goal-panel-files")).toHaveTextContent("a.py");
     expect(screen.getByRole("link", { name: "查看运行记录" })).toHaveAttribute("href", "/runs?goal=g");
+  });
+
+  it("renders an earlier blocked explanation while the current reason remains in technical details", () => {
+    const old = { classification: "failed", message: "Executor failed: 先前缺少文件", detail: "", event_id: "a" };
+    const current = { ...old, message: "Executor failed: 现在需要权限", event_id: "b" };
+    const g: PlatformGoal = { ...GOAL, task_links: GOAL.task_links?.map(link => ({ ...link, failure: current })) };
+    const stale = { ...timeline, steps: [{ ...timeline.steps[0], attempts: [{
+      ...attempt(1, "task-3", "FAILED", "magpie-codex-gpt-6.1-sol", old),
+      events: [activity("a", "BLOCKED", "Run blocked", {
+        type: "EXECUTOR_FINISHED", task_id: "task-3", description: "先前缺少文件",
+      })],
+    }] }] };
+    renderThread(g, stale);
+    const message = within(turn("task-3"));
+    expect(message.getByText("执行受阻：先前缺少文件")).toBeVisible();
+    const stop = message.getByTestId("thread-stop");
+    expect(stop.querySelector("details")).not.toHaveAttribute("open");
+    expect(stop).toHaveTextContent(current.message);
+    expect(message.getAllByText(current.message)).toHaveLength(1);
   });
 
   it("links to run detail without promising omitted events", () => {
