@@ -24,6 +24,7 @@ STALE_AFTER_SECONDS = 600
 
 BACKEND_STATUS_TO_FRONTEND_STATE: dict[str, str] = {
     "QUEUED": "WAITING_FOR_OWNER",
+    "QUOTA_WAIT": "QUOTA_WAIT",
     "PREPARING_WORKSPACE": "RUNNING",
     "RUNNING": "RUNNING",
     "RUNNING_FIXTURE": "RUNNING",
@@ -93,6 +94,11 @@ def _safe_text(value: Any, *, limit: int = _MAX_TEXT) -> str:
     if not value or _SENSITIVE_RE.search(value) or _OPAQUE_SECRET_RE.search(value):
         return ""
     return value[:limit]
+
+
+def public_event_id(value: Any) -> str:
+    """The bounded identifier exposed on public activity rows."""
+    return _safe_text(value, limit=128)
 
 
 def _safe_prose(value: Any, *, limit: int) -> str:
@@ -429,7 +435,7 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
         "exit_code": exit_code,
     } if command else None
     return {
-        "id": _safe_text(event.get("id"), limit=128),
+        "id": public_event_id(event.get("id")),
         "task_id": _safe_text(event.get("task_id", getattr(task, "id", "")), limit=128),
         "type": event_type,
         "timestamp": _time_text(event.get("timestamp")),
@@ -560,7 +566,7 @@ def _liveness(
         state = "TERMINAL"
     elif status == "VALIDATING":
         state = "VALIDATING"
-    elif status in {"QUEUED", "PREPARING_WORKSPACE"}:
+    elif status in {"QUEUED", "PREPARING_WORKSPACE", "QUOTA_WAIT"}:
         state = "WAITING"
     elif status == "INTERRUPTED":
         state = "STALE"

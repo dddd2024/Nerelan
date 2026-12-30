@@ -369,7 +369,8 @@ def test_magpie_disabled_performs_zero_network_calls(tmp_path: Path, monkeypatch
 @pytest.mark.parametrize("owner_window", [False, True])
 @pytest.mark.parametrize("case", ["team", "missing", "unbound", "outside", "outside_parts", "conflict", "wrong_epoch",
                                   "legacy_review_price", "step_review_price", "native_overlap", "free_route",
-                                  "outside_larger", "team_larger", "single_complete", "single_missing"])
+                                  "outside_larger", "team_larger", "single_complete", "single_missing",
+                                  "same_role_missing", "single_local_missing"])
 def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_path, owner_window, case):
     from reverse_agent.model_access.magpie_usage import parse_usage_request
     from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
@@ -380,7 +381,7 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
         control = PlatformControlStore(store)
         service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
         win = _budget_window(service, policy_id="mixed", max_tokens=200_000, reservation=50_000)
-        single = case in {"single_complete", "single_missing"}
+        single = case in {"single_complete", "single_missing", "single_local_missing"}
         outside = case in {"outside", "outside_parts", "legacy_review_price", "step_review_price", "native_overlap",
                            "outside_larger"}
         priced_cap = case in {"legacy_review_price", "step_review_price"}
@@ -390,7 +391,7 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
         task = store.create_task(title="scope", executor_kind="codex" if case == "native_overlap" else "opencode",
                                  binding_ref="gpt-5",
                                  orchestration_mode="single" if outside or single else "sequential_team")
-        if single:
+        if single or case == "same_role_missing":
             store._conn.execute("UPDATE platform_autonomous_windows SET max_token_units=50000 WHERE id=?", (win.id,))
         epoch, _ = control.claim_task(window_id=win.id, task_id=task.id, owner="owner", lease_ms=60_000)
         if owner_window:
@@ -418,9 +419,14 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
         rows = []
         stages = [("executor", 40_000)] if outside else [("planner", 10_000), ("coder", 30_000), ("reviewer", 20_000)]
         for role, amount in stages:
-            observe(role, amount)
+            gap = case in {"same_role_missing", "single_local_missing"} and role == "coder"
+            observe(role, 10_000 if gap else amount)
             rid, session = f"rid-{role}", "s-one" if single else f"s-{role}"
-            meta = dict(agent_session_id=session, request_ids=[rid])
+            meta = dict(agent_session_id=session, request_ids=[rid, "rid-extra"] if gap else [rid])
+            if gap:
+                rows.append(parse_usage_request(_wire("rid-extra", 1, session=session, model="gpt-5",
+                                                     **{"in": 20_000, "out": 0})))
+                amount = 10_000
             store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="receipt", metadata=meta)
             if case != "unbound":
                 store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="role",
@@ -443,6 +449,8 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
         result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch)
         assert result["status"] == "reconciled"
         raw = store.list_usage_observations(task.id)
+        if case in {"same_role_missing", "single_local_missing"}:
+            store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
         control.complete_task_claim(window_id=win.id, task_id=task.id, owner="owner", epoch=epoch, result="success")
     finally:
         store._conn.close()
@@ -453,10 +461,16 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
         reservation = store._conn.execute("SELECT * FROM platform_budget_reservations WHERE task_id=?", (task.id,)).fetchone()
         after = control.get_window(win.id)
         fact = json.loads(reservation["settlement_json"])
-        if case in {"team", "outside", "outside_parts", "single_complete"}:
+        if case in {"same_role_missing", "single_local_missing"}:
+            from reverse_agent.platform_v1.usage_ledger import task_token_records
+
+            assert all(r.status == "OBSERVED" for r in raw)
+            assert sum(r.input_units for r in raw if r.source_kind != "magpie_measured") == 40_000
+            assert task_token_records(store)[0]["tokens"]["input"] == 60_000
+        if case in {"team", "outside", "outside_parts", "single_complete", "single_local_missing"}:
             assert reservation["state"] == "OVERRUN"
             assert reservation["observed_token_units"] == after.observed_token_units == fact["tokens"]["input"] == 60_000
-            assert reservation["observed_cost_micro_units"] == (12_000 if outside else 30_000)
+            assert reservation["observed_cost_micro_units"] == (12_000 if outside else len(rows) * 10_000)
             assert len(fact["observation_ids"]) == (2 if outside else 1)
         else:
             assert reservation["state"] == reservation["quota_state"] == "UNKNOWN"
@@ -465,7 +479,7 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
             if owner_window:
                 expected = {"outside_larger": 100_000, "team_larger": 100_000, "free_route": 0}
                 assert after.observed_token_units == expected.get(case, 60_000)
-                if single:
+                if single or case == "same_role_missing":
                     assert (after.status, after.stop_reason) == ("BLOCKED", "usage_unknown_budget_reached")
                 if priced_cap:
                     assert after.observed_cost_micro_units == (12_000 if case == "step_review_price" else 10_000)

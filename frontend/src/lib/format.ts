@@ -103,6 +103,7 @@ export const TONE_MUTED_FLAT = "bg-ra-light text-ra-text-tertiary";
 export function runDisplayState(run: { state: string; status?: string }): string {
   if (run.status === "QUEUED") return "QUEUED";
   if (run.status === "CANCELLED") return "CANCELLED";
+  if (run.status === "QUOTA_WAIT") return "QUOTA_WAIT";
   return run.state;
 }
 
@@ -134,6 +135,8 @@ export function runStateStyle(state: RunState | string): StateStyle {
       return { label: "终态失败", badge: TONE_ERROR, dot: "bg-ra-status-error" };
     case "WAITING_FOR_OWNER":
       return { label: "等待 Owner", badge: TONE_WARNING, dot: "bg-ra-status-warning" };
+    case "QUOTA_WAIT":
+      return { label: runtimeMessage(state).label, badge: TONE_WARNING, dot: "bg-ra-status-warning" };
     // The read model folds these into WAITING_FOR_OWNER / FAILED_TERMINAL; the
     // raw task status says what they are (see `runDisplayState`).
     case "QUEUED":
@@ -169,6 +172,7 @@ export function runStateTone(
     case "FAILED_TERMINAL":
       return "error";
     case "REWORK_REQUIRED":
+    case "QUOTA_WAIT":
     case "WAITING_FOR_OWNER":
       return "warning";
     default:

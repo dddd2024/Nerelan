@@ -12,7 +12,11 @@ from reverse_agent.platform_v1.run_store import TaskStoreError
 
 
 @pytest.fixture
-def active(setup, tmp_path, monkeypatch):
+def active(setup, tmp_path, monkeypatch, request):
+    return _active(setup, tmp_path, monkeypatch, checked=getattr(request, "param", False))
+
+
+def _active(setup, tmp_path, monkeypatch, *, checked=False):
     repo = tmp_path / "project"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -20,6 +24,13 @@ def active(setup, tmp_path, monkeypatch):
     git(repo, "config", "user.name", "Nerelan")
     (repo / "original.txt").write_bytes(b"base\n")
     git(repo, "add", "original.txt")
+    if checked:
+        (repo / "test_report.py").write_text(
+            "from pathlib import Path\n"
+            "def test_report():\n"
+            "    assert Path('original.txt').read_text().strip() == 'completed edit'\n", encoding="utf-8")
+        (repo / ".gitignore").write_bytes(b"__pycache__/\n.pytest_cache/\n")
+        git(repo, "add", "test_report.py", ".gitignore")
     git(repo, "commit", "-m", "base")
     base = git(repo, "rev-parse", "HEAD")
     for module in (owner_window, goal_service):
@@ -35,13 +46,19 @@ def active(setup, tmp_path, monkeypatch):
     goal = goals.create({"objective": "Finish my partially edited report", "repository": "owner/repo",
                          "idempotency_key": "exit-test", "executor_kind": "codex", "binding_ref": "pinned",
                          "orchestration_mode": "single"})
-    goals.plan(goal.id, expected_revision=1)
+    if checked:
+        from dataclasses import asdict
+        step, = goals._derive_tasks(goal, goals._derive_acceptance(goal.objective))
+        goals.plan(goal.id, expected_revision=1, tasks=[dict(asdict(step), validation_checks=[
+            {"profile_id": "python_pytest", "working_directory": "."}])])
+    else:
+        goals.plan(goal.id, expected_revision=1)
     admission = setup.host._owner_window_admission
     req = admission.card_request([goal.id])["request"]
     window = admission.admit_from_card(**req, card_digest=admission.preflight(**req)["card_digest"])
     tid = control.list_goal_tasks(goal.id)[0]["task_id"]
     task = store.get_task(tid)
-    owner = "coordinator-12345-abcdef00"
+    owner = f"coordinator-{os.getpid()}-abcdef00" if checked else "coordinator-12345-abcdef00"
     epoch, _ = control.claim_task(window_id=window.id, task_id=tid, owner=owner, lease_ms=900000)
     lease = store._acquire_durable_lease(task_id=tid, execution_id=task.execution_id, lease_owner=owner)
     root = tmp_path / "workspaces"
@@ -60,7 +77,7 @@ def active(setup, tmp_path, monkeypatch):
         })), run_id=lease.run_id, task_id=tid, owner=owner, epoch=lease.epoch)
     (wt / "partial.txt").write_bytes(b"half written\n")
     return SimpleNamespace(control=control, goals=goals, goal=goal, tid=tid, store=store, window=window, owner=owner,
-                           root=root, repo=repo, wt=wt, base=base, epoch=epoch, lease=lease)
+                           root=root, repo=repo, wt=wt, base=base, epoch=epoch, lease=lease, checked=checked)
 
 
 def test_stop_requires_a_matching_active_local_session_and_is_idempotent(active):
@@ -377,7 +394,7 @@ def _published_success(a):
         task_id=a.tid, run=run, lease=a.lease, executor=SimpleNamespace(execute_role_prepared=execute_role),
         prepared=SimpleNamespace(worktree=a.wt), workspace_root=str(a.root),
         idempotency_key=op["idempotency_key"], request_digest=op["request_digest"])
-    assert result.success and calls == [a.wt]
+    assert result.success and calls == [a.wt], result
     # Observe a dead worker beyond its durable lease; keep the claim unexpired so
     # generic stale-claim retirement cannot make this test pass.
     a.store._conn.execute("UPDATE durable_runs SET lease_expiry_ms=1")
@@ -397,8 +414,76 @@ def _published_rows(a):
     }
 
 
+@pytest.mark.parametrize("active", [False, True], ids=["hygiene", "checked_once"], indirect=True)
+def test_once_settlement_does_not_mark_a_new_revision_complete(active, monkeypatch):
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    a = active
+    _published_success(a)
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda owner: owner == a.owner)
+    second = TaskStore(a.store.db_path)
+    other = PlatformControlStore(second)
+    original = a.control.list_goal_tasks
+    amended = []
+
+    def while_projecting(goal_id):
+        links = original(goal_id)
+        if not amended and not a.store._conn.in_transaction:
+            # The old success has settled. The UI observes it and the user
+            # edits the Goal before this connection projects the old links.
+            resolved = other.refresh_goal_status(goal_id)
+            assert resolved.status == "COMPLETED"
+            amended.append(other.amend_goal(goal_id, expected_revision=resolved.revision, objective="Next edit"))
+        return links
+
+    monkeypatch.setattr(a.control, "list_goal_tasks", while_projecting)
+    try:
+        assert local_drafts.recover_desktop_drafts(a.control, a.root) == (a.tid,)
+        assert len(amended) == 1
+        current = other.get_goal(a.goal.id)
+        assert (current.revision, current.status) == (amended[0].revision, "DRAFT")
+        assert current == amended[0]
+    finally:
+        second._conn.close()
+
+
+@pytest.mark.parametrize("cause", ["changed_tree", "changed_plan", "missing_proof", "extra_proof", "failed_proof",
+                                   "wrong_contract", "unknown_operation"])
+def test_checked_once_requires_current_approval_and_exact_validated_tree(setup, tmp_path, monkeypatch, cause):
+    from reverse_agent.platform_v1.functional_validation import functional_evidence
+
+    a = _active(setup, tmp_path, monkeypatch, checked=True)
+    _published_success(a)
+    assert functional_evidence(a.store.get_task(a.tid))["verified"]
+    conn = a.store._conn
+    if cause == "changed_tree":
+        (a.wt / "original.txt").write_bytes(b"edited after the check\n")
+    else:
+        changes = {
+            "changed_plan": "UPDATE platform_goals SET plan_markdown='different'",
+            "missing_proof": "UPDATE task_evidence SET category='Other' WHERE category='FunctionalValidation'",
+            "failed_proof": "UPDATE task_evidence SET status='FAILED' WHERE category='FunctionalValidation'",
+            "extra_proof": ("INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                            "SELECT 'extra',task_id,category,label,value,status,detail,raw_json_digest "
+                            "FROM task_evidence WHERE category='FunctionalValidation'"),
+            "wrong_contract": "UPDATE task_evidence SET label='old' WHERE category='FunctionalContract'",
+            "unknown_operation": "UPDATE durable_external_operations SET state='UNKNOWN'",
+        }
+        assert conn.execute(changes[cause]).rowcount == 1
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda owner: owner == a.owner)
+    before = _published_rows(a)
+    assert not local_drafts.recover_desktop_drafts(a.control, a.root)
+    assert _published_rows(a) == before
+    assert conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+    assert conn.execute("SELECT state FROM platform_budget_reservations").fetchone()[0] == "ACTIVE"
+    assert not conn.execute("SELECT 1 FROM platform_operation_receipts "
+                            "WHERE reason='coordinator_claim_completed'").fetchone()
+
+
 @pytest.mark.parametrize("observed", ["missing", "partial", "known_tokens"])
 @pytest.mark.parametrize("already_refreshed", [False, True])
+@pytest.mark.parametrize("active", [False, True], ids=["hygiene", "checked_once"], indirect=True)
 def test_published_success_after_host_exit_settles_existing_once_claim(active, setup, monkeypatch,
                                                                       observed, already_refreshed):
     from reverse_agent.platform_v1.control_store import PlatformControlStore
@@ -427,7 +512,12 @@ def test_published_success_after_host_exit_settles_existing_once_claim(active, s
 
     before = _published_rows(a)
     proof = functional_evidence(a.store.get_task(a.tid))
-    assert proof["verified"] is False  # execution-only success is not functional validation
+    if a.checked:
+        assert proof["verified"] and proof["checks"][0]["test_report"]["accepted"]
+    else:
+        assert not proof["verified"]  # execution-only success is not functional validation
+    monkeypatch.setattr("reverse_agent.platform_v1.functional_validation._run_check",
+                        lambda *args, **kw: pytest.fail("recovery must never rerun the approved check"))
     with_reopened = TaskStore(a.store.db_path)
     try:
         reopened = SimpleNamespace(**{**vars(a), "store": with_reopened,
