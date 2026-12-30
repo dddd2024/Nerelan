@@ -261,6 +261,7 @@ const TASK_STATES: Record<Task["state"], true> = {
   READY_FOR_HUMAN: true,
   RUNNING: true,
   QUEUED: true,
+  NOT_DISPATCHED: true,
   INTERRUPTED: true,
   CANCELLED: true,
   QUOTA_WAIT: true,
@@ -270,10 +271,11 @@ const TASK_STATES: Record<Task["state"], true> = {
   WAITING_FOR_OWNER: true,
 };
 
-export function normalizeTaskState(value: unknown, backendStatus?: unknown): Task["state"] {
+export function normalizeTaskState(value: unknown, backendStatus?: unknown, blocker?: unknown): Task["state"] {
   const display = runDisplayState({
     state: typeof value === "string" ? value : "",
     status: typeof backendStatus === "string" ? backendStatus : undefined,
+    dispatch_wait: blocker,
   });
   return Object.hasOwn(TASK_STATES, display) ? display as Task["state"] : "WAITING_FOR_OWNER";
 }

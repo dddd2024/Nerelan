@@ -16,6 +16,7 @@ export type RunState =
   | "READY_FOR_HUMAN"
   | "RUNNING"
   | "QUEUED"
+  | "NOT_DISPATCHED"
   | "INTERRUPTED"
   | "CANCELLED"
   | "QUOTA_WAIT"

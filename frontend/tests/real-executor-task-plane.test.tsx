@@ -109,6 +109,45 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     expect(methods.every(method => method === "GET")).toBe(true);
   });
 
+  it("keeps stopped or superseded work in history without polling an obsolete queue", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    vi.useFakeTimers();
+    const tasks = ["dispatch_goal_blocked", "dispatch_window_inactive", "dispatch_goal_ended"].map((blocker, i) => ({
+      id: "old" + i, status: i === 2 ? "INTERRUPTED" : "QUEUED", title: "Previous task",
+      frontend_task: { state: "WAITING_FOR_OWNER", blocker, nextAction: "Review linked goal" },
+    }));
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+      const path = new URL(String(url)).pathname;
+      if (path.startsWith("/api/tasks")) reads.push(path);
+      return Response.json(path === "/api/tasks" ? { tasks } : tasks.find(t => path.endsWith(t.id)) ?? {});
+    }));
+    const client = makeQueryClient();
+    const view = renderWithProviders(<TasksPage />);
+    const hook = renderHook(() => [useTask("old0"), useTask("old2")], {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(screen.queryByTestId("section-queued")).not.toBeInTheDocument();
+      const recent = screen.getByTestId("section-recent");
+      expect(recent).toHaveTextContent("目标受阻");
+      expect(recent).toHaveTextContent("执行窗口不可用");
+      expect(recent).toHaveTextContent("原计划已结束");
+      expect(recent).not.toHaveTextContent(/排队中|确认能否恢复|等待 Owner/);
+      expect(hook.result.current[0].data?.backendStatus).toBe("QUEUED");
+      expect(hook.result.current[1].data?.backendStatus).toBe("INTERRUPTED");
+      expect(reads.sort()).toEqual(["/api/tasks", "/api/tasks/old0", "/api/tasks/old2"]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+      expect(reads).toHaveLength(3);
+    } finally {
+      view.unmount();
+      hook.unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("rechecks a paused detail while visible and stops after the authoritative result", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     vi.useFakeTimers();

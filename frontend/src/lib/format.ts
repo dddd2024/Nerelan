@@ -99,9 +99,14 @@ export const TONE_ERROR_FLAT = "bg-ra-status-error/12 text-ra-status-error";
 export const TONE_NEUTRAL_FLAT = "bg-ra-light text-ra-text-secondary";
 export const TONE_MUTED_FLAT = "bg-ra-light text-ra-text-tertiary";
 
+export function dispatchInactive(reason: unknown): boolean {
+  return reason === "dispatch_goal_ended" || reason === "dispatch_goal_blocked" || reason === "dispatch_window_inactive";
+}
+
 /** Display the precise host status while preserving the state used by action guards. */
-export function runDisplayState(run: { state: string; status?: string }): string {
+export function runDisplayState(run: { state: string; status?: string; dispatch_wait?: unknown }): string {
   const raw = run.status;
+  if (raw === "QUEUED" && dispatchInactive(run.dispatch_wait)) return "NOT_DISPATCHED";
   if (raw === "QUEUED" || raw === "CANCELLED" || raw === "QUOTA_WAIT" || raw === "INTERRUPTED") return raw;
   return run.state;
 }
@@ -142,6 +147,8 @@ export function runStateStyle(state: RunState | string): StateStyle {
       return { label: "排队中", badge: TONE_NEUTRAL, dot: "bg-ra-border-strong" };
     case "INTERRUPTED":
       return { label: "已中断", badge: TONE_NEUTRAL, dot: "bg-ra-status-stopped" };
+    case "NOT_DISPATCHED":
+      return { label: "未派发", badge: TONE_NEUTRAL, dot: "bg-ra-status-stopped" };
     case "CANCELLED":
       return { label: "已取消", badge: TONE_NEUTRAL, dot: "bg-ra-status-stopped" };
     default:

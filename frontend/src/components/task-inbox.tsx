@@ -73,7 +73,8 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
   // its own folded group, so 需要你处理 lists only what the Owner can act on.
   const queuedOnly = (t: Task) => (!t.blocker || t.blocker === "dispatch_quota_wait") && (t.state === "QUEUED" ||
     (t.state === "WAITING_FOR_OWNER" && t.nextAction === "Waiting for executor dispatch"));
-  const needsAction = (t: Task) => t.state === "READY_FOR_HUMAN" || t.state === "INTERRUPTED" ||
+  const needsAction = (t: Task) => t.state === "READY_FOR_HUMAN" ||
+    (t.state === "INTERRUPTED" && t.blocker !== "dispatch_goal_ended") ||
     ((t.state === "WAITING_FOR_OWNER" || t.state === "QUEUED") && !queuedOnly(t));
   const needsAttention = tasks.filter(needsAction);
   const queued = tasks.filter(queuedOnly);

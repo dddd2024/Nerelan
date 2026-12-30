@@ -339,12 +339,15 @@ describe("Agent Runs page", () => {
     const held = { ...httpRun("held"), status: "QUEUED", state: "WAITING_FOR_OWNER", dispatch_wait: "quota_capacity" };
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ runs: [
       held, { ...held, task_id: "moved", status: "RUNNING", state: "RUNNING" },
+      { ...held, task_id: "closed", dispatch_wait: "dispatch_goal_ended" },
       { ...held, task_id: "other", dispatch_wait: "do-not-render-raw-reason" },
     ] })));
     renderWithProviders(<RunsPage />);
     expect(await screen.findByTestId("run-state-held")).toHaveTextContent("排队中");
     expect(screen.getByTestId("run-held")).toHaveTextContent("上次额度检查未通过");
     expect(screen.getByTestId("run-moved")).not.toHaveTextContent("上次额度检查未通过");
+    expect(screen.getByTestId("run-state-closed")).toHaveTextContent("未派发");
+    expect(screen.getByTestId("run-closed")).toHaveTextContent("原计划已结束");
     expect(screen.getByTestId("run-other")).not.toHaveTextContent(/上次额度检查未通过|do-not-render/);
   });
 

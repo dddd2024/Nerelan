@@ -2803,6 +2803,55 @@ def test_queued_quota_hold_has_one_read_only_explanation_before_dispatch(task_se
     assert not store._conn.execute("SELECT 1 FROM platform_budget_reservations").fetchone()
 
 
+@pytest.mark.parametrize(("goal_state", "window_state", "task_state", "reason"), [
+    ("BLOCKED", "STOPPED", "QUEUED", "dispatch_goal_blocked"),
+    ("RUNNING", "BLOCKED", "QUEUED", "dispatch_window_inactive"),
+    ("RUNNING", "EXPIRED", "QUEUED", "dispatch_window_inactive"),
+    ("RUNNING", "expired_by_clock", "QUEUED", "dispatch_window_inactive"),
+    ("SUPERSEDED", "ACTIVE", "INTERRUPTED", "dispatch_goal_ended"),
+    ("SUPERSEDED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("COMPLETED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("new_revision", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("RUNNING", "ACTIVE", "QUEUED", "quota_capacity"),
+    ("RUNNING", "ACTIVE", "INTERRUPTED", None),
+])
+def test_waiting_rows_follow_their_own_goal_revision_and_window(
+    task_server, goal_state, window_state, task_state, reason,
+):
+    from test_run_read_model import _seed_goal_with_task
+    from test_unattended_coordinator import _budget_window
+
+    base, server = task_server
+    store, control = server.RequestHandlerClass.store, server.RequestHandlerClass.control_store
+    window = _budget_window(_legacy_fixture_autonomy(store), policy_id="history", max_tokens=0, reservation=0)
+    goal, task = _seed_goal_with_task(control, store, "dispatch")
+    conn = store._conn
+    conn.execute("UPDATE tasks SET status=?,executor_kind='opencode',binding_ref='held' WHERE id=?", (task_state, task.id))
+    conn.execute("UPDATE platform_goals SET status=?,revision=?,window_id=? WHERE id=?",
+                 ("RUNNING" if goal_state == "new_revision" else goal_state,
+                  2 if goal_state == "new_revision" else 1, window.id, goal.id))
+    if window_state == "expired_by_clock":
+        conn.execute("UPDATE platform_autonomous_windows SET expires_at='2020-01-01T00:00:00Z' WHERE id=?", (window.id,))
+    else:
+        conn.execute("UPDATE platform_autonomous_windows SET status=? WHERE id=?", (window_state, window.id))
+    conn.execute("INSERT INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,"
+                 "small_task,safety_buffer,verdict_json) VALUES (?,'held','a','{}','{}',0,10,?)",
+                 (task.id, json.dumps({"decision": "quota_wait", "reason": "quota_capacity"})))
+    before = conn.total_changes
+    for path in ("/api/tasks", "/api/tasks/" + task.id, "/api/runs", "/api/runs/" + task.id):
+        code, body = _req(base, "GET", path)
+        assert code == 200
+        row = body["tasks"][0] if path == "/api/tasks" else body["runs"][0] if path == "/api/runs" else body
+        assert row["status"] == task_state
+        if "frontend_task" in row:
+            assert row["frontend_task"]["blocker"] == ("dispatch_quota_wait" if reason == "quota_capacity" else reason or "")
+        else:
+            assert row.get("dispatch_wait") == reason
+    assert conn.total_changes == before
+    assert store.get_task(task.id).status == task_state
+    assert control.quota_hold(task.id)["reason"] == "quota_capacity"
+
+
 def test_new_read_model_routes_fail_closed_on_unknown_paths(task_server) -> None:
     base, _ = task_server
     status, _ = _req(base, "GET", "/api/inbox/extra/segments")
