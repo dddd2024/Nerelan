@@ -33,8 +33,14 @@ interface GoalComposerProps {
   renderSubmissionError?: (error: Error) => ReactNode;
 }
 
+interface UnconfirmedDesktopChoice {
+  executor: Exclude<UsableExecutorId, "opencode">;
+  attemptId: string;
+}
+
 interface GoalComposerDraft extends StartGoalInput {
   desktopChoice?: boolean;
+  unconfirmedDesktopChoice?: UnconfirmedDesktopChoice;
   confirmed: boolean;
 }
 
@@ -91,6 +97,13 @@ function freshDraft(): GoalComposerDraft {
   };
 }
 
+function isUnconfirmedDesktopChoice(value: unknown): value is UnconfirmedDesktopChoice {
+  if (!value || typeof value !== "object") return false;
+  const choice = value as Partial<UnconfirmedDesktopChoice>;
+  return (choice.executor === "codex" || choice.executor === "claude_code")
+    && typeof choice.attemptId === "string" && OPERATION_ID_PATTERN.test(choice.attemptId);
+}
+
 function readDraft(): GoalComposerDraft {
   const fallback = freshDraft();
   if (typeof window === "undefined") return fallback;
@@ -113,7 +126,8 @@ function readDraft(): GoalComposerDraft {
       typeof parsed.operationId !== "string" ||
       !OPERATION_ID_PATTERN.test(parsed.operationId) ||
       typeof parsed.confirmed !== "boolean" ||
-      (parsed.teamMode !== undefined && typeof parsed.teamMode !== "boolean")
+      (parsed.teamMode !== undefined && typeof parsed.teamMode !== "boolean") ||
+      (parsed.unconfirmedDesktopChoice !== undefined && !isUnconfirmedDesktopChoice(parsed.unconfirmedDesktopChoice))
     ) {
       throw new Error("invalid_goal_composer_draft");
     }
@@ -127,6 +141,7 @@ function readDraft(): GoalComposerDraft {
       confirmed: parsed.confirmed,
       teamMode: parsed.teamMode === true,
       desktopChoice: parsed.desktopChoice === true,
+      ...(parsed.unconfirmedDesktopChoice !== undefined && { unconfirmedDesktopChoice: parsed.unconfirmedDesktopChoice }),
     };
   } catch {
     try {
@@ -138,12 +153,27 @@ function readDraft(): GoalComposerDraft {
   }
 }
 
-function persistDraft(draft: GoalComposerDraft) {
-  if (typeof window === "undefined") return;
+function persistDraft(draft: GoalComposerDraft): boolean {
+  if (typeof window === "undefined") return false;
   try {
     window.sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    return true;
   } catch {
-    // Draft persistence must never block the user's in-memory editing.
+    // Ordinary draft editing is best-effort. Native choice receipts must be durable.
+    return false;
+  }
+}
+
+function ownsPersistedDesktopChoice(draft: GoalComposerDraft, attempt: UnconfirmedDesktopChoice): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+    const stored = raw ? JSON.parse(raw) as Partial<GoalComposerDraft> | null : null;
+    return stored?.operationId === draft.operationId
+      && stored?.unconfirmedDesktopChoice?.attemptId === attempt.attemptId
+      && stored?.unconfirmedDesktopChoice?.executor === attempt.executor;
+  } catch {
+    return false;
   }
 }
 
@@ -222,6 +252,7 @@ export function GoalComposer({
     return promise ? { operationId: draft.operationId, promise } : null;
   });
   const [bindingTouched, setBindingTouched] = useState(false);
+  const [choiceStorageError, setChoiceStorageError] = useState(false);
   const [submissionError, setSubmissionError] = useState<{ operationId: string; error: Error } | null>(null);
   const draftRef = useRef(draft);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -317,11 +348,14 @@ export function GoalComposer({
     return () => { active = false; };
   }, [clearSavedDraft, reportSubmissionError, restoredSave]);
 
-  // Auto-select the first usable executor on Home so users never hit an empty-selection error.
+  // Only a fresh, untouched draft may receive a desktop default.
+  // Restored drafts (including legacy choices) have a boolean desktopChoice.
   useEffect(() => {
-    if (!showAssistants || usableExecutors.length === 0) return;
-    const currentValid = draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind);
-    if (currentValid) return;
+    const current = draftRef.current;
+    if (!showAssistants || current.desktopChoice !== undefined || current.unconfirmedDesktopChoice || current.objective !== ""
+        || busy || restoredSave || savingDrafts.has(current.operationId)
+        || assistant.isPending || assistant.isError || picker.isPending || pickingRef.current
+        || usableExecutors.length === 0) return;
     const first = usableExecutors[0].id;
     const firstBinding = first === "codex"
       ? undefined
@@ -333,26 +367,45 @@ export function GoalComposer({
       bindingRef: firstBinding?.bindingId ?? "",
       desktopChoice: true,
     });
-  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind, replaceDraft]);
+  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.unconfirmedDesktopChoice,
+    draft.executorKind, draft.operationId, busy, restoredSave, assistant.isPending, assistant.isError, picker.isPending, replaceDraft]);
 
   /*
    * Default the binding to one that exists rather than to a remembered name.
    * Runs once, and never overwrites a binding the user typed themselves.
    */
   useEffect(() => {
-    if (draft.teamMode || draft.executorKind === "deterministic_fixture" || draft.executorKind === "codex" || bindingTouched || bindingsQuery.data === undefined) return;
+    if (draftRef.current.unconfirmedDesktopChoice || draft.teamMode || draft.executorKind === "deterministic_fixture"
+        || draft.executorKind === "codex" || bindingTouched || bindingsQuery.data === undefined) return;
     const usable = usableBindings[0];
     if (!usable || draftRef.current.bindingRef) return;
     replaceDraft({ ...draftRef.current, bindingRef: usable.bindingId });
-  }, [draft.teamMode, draft.executorKind, bindingTouched, bindingsQuery.data, usableBindings, replaceDraft]);
+  }, [draft.unconfirmedDesktopChoice, draft.teamMode, draft.executorKind, bindingTouched, bindingsQuery.data, usableBindings, replaceDraft]);
 
-  function editDraft(patch: Partial<GoalComposerDraft>) {
-    replaceDraft({
-      ...draftRef.current,
-      ...(patch.bindingRef !== undefined && { desktopChoice: false }),
+  function editDraft(patch: Partial<GoalComposerDraft>): boolean {
+    const current = draftRef.current;
+    const next: GoalComposerDraft = {
+      ...current,
       ...patch,
+      // Any deliberate edit retires pristine-default eligibility without
+      // changing the existing meaning of an explicit desktop selection.
+      desktopChoice: patch.desktopChoice ?? (patch.bindingRef !== undefined ? false : current.desktopChoice ?? false),
       operationId: createOperationId(),
-    });
+    };
+    // A deliberate alternative route, like a native receipt, must retire the
+    // marker durably before the submit gate opens. Ordinary edits remain best-effort.
+    if (current.unconfirmedDesktopChoice && !next.unconfirmedDesktopChoice) {
+      if (!textareaRef.current || busy || selecting) return false;
+      if (!persistDraft(next)) {
+        setChoiceStorageError(true);
+        return false;
+      }
+      replaceDraft(next, false);
+      setChoiceStorageError(false);
+    } else {
+      replaceDraft(next);
+    }
+    return true;
   }
 
   const planOnly = !draft.teamMode && isPlanOnlyFixture(draft.executorKind);
@@ -371,15 +424,18 @@ export function GoalComposer({
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
   const needsAssistant = Boolean(selectedLocalProject?.offlineApp && !draft.desktopChoice);
-  // A failed explicit choice must never fall through to automatic team dispatch.
-  const choiceFailed = assistant.isError && (!draft.desktopChoice || draft.executorKind === assistant.variables);
+  // A rejected or unconfirmed native choice must not fall through to the previous route, even after remount.
+  const unconfirmedChoice = draft.unconfirmedDesktopChoice;
+  const choiceFailed = assistant.isError || Boolean(unconfirmedChoice);
   const signedOut = draft.desktopChoice && (draft.executorKind === "codex" || draft.executorKind === "claude_code")
     && assistantStatus?.[draft.executorKind] === "managed_login_unavailable";
+  const selectedExecutorUnavailable = showAssistants && !draft.teamMode && draft.executorKind !== "deterministic_fixture"
+    && !usableExecutors.some((item) => item.id === draft.executorKind);
   const saving = busy || restoredSave?.operationId === draft.operationId;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
     repositoryReady &&
-    !bindingMissing && !choiceFailed && !signedOut &&
+    !bindingMissing && !choiceFailed && !signedOut && !selectedExecutorUnavailable &&
     !saving && !selecting;
 
   /*
@@ -394,9 +450,16 @@ export function GoalComposer({
    */
   const blockedReason = saving
     ? "正在创建目标…"
+    : choiceStorageError ? "无法保存或确认本次执行器选择，请检查浏览器存储后重新选择。"
+    : unconfirmedChoice
+      ? assistant.isPending
+        ? "正在确认执行器…"
+        : `执行器切换尚未确认（${unconfirmedChoice.executor === "codex" ? "Codex" : "Claude Code"}），请重新选择执行器。`
     : needsAssistant ? "请选择执行器（Codex 或 Claude Code）。"
     : objectiveLength === 0
       ? null
+      : selectedExecutorUnavailable
+        ? "已选执行器暂不可用，请重新选择执行器或到设置里检查。"
       : (choiceFailed || signedOut)
         ? "当前通道不可用，请换一个执行器或到设置里检查。"
         : !repositoryReady
@@ -414,28 +477,79 @@ export function GoalComposer({
     });
   }
 
+  function returnToAutomaticTeam() {
+    const current = draftRef.current;
+    if (busy || selecting || !current.unconfirmedDesktopChoice || !current.teamMode
+        || current.executorKind !== "opencode") return;
+    assistant.reset();
+    if (editDraft({
+      teamMode: true,
+      bindingRef: "",
+      desktopChoice: current.desktopChoice ?? false,
+      unconfirmedDesktopChoice: undefined,
+    })) setBindingTouched(false);
+  }
+
   function chooseExecutor(executor: UsableExecutorId) {
+    if (busy || selecting) return;
     if (executor === "opencode") {
       assistant.reset();
       const firstBinding = allBindings.find((binding) => binding.executorId === "opencode");
-      setBindingTouched(false);
-      editDraft({
+      if (editDraft({
         executorKind: "opencode",
         teamMode: !firstBinding,
         bindingRef: firstBinding?.bindingId ?? "",
         desktopChoice: true,
-      });
+        unconfirmedDesktopChoice: undefined,
+      })) setBindingTouched(false);
       return;
     }
+    setChoiceStorageError(false);
+
+    // Retire the previous operation before the POST. A lost response or a
+    // late receipt after remount must never authorize the previous route.
+    const attempt: UnconfirmedDesktopChoice = { executor, attemptId: createOperationId() };
+    const current = draftRef.current;
+    const pending: GoalComposerDraft = {
+      ...current,
+      desktopChoice: current.desktopChoice ?? false,
+      unconfirmedDesktopChoice: attempt,
+      operationId: attempt.attemptId,
+    };
+    const persisted = persistDraft(pending);
+    replaceDraft(pending, false);
+    if (!persisted || !ownsPersistedDesktopChoice(pending, attempt)) {
+      setChoiceStorageError(true);
+      return;
+    }
+
     assistant.mutate(executor, {
       onSuccess: ({ executor: chosen, bindingRef }) => {
-        setBindingTouched(chosen !== "codex");
-        editDraft({
+        const latest = draftRef.current;
+        if (!textareaRef.current || chosen !== attempt.executor
+            || latest.unconfirmedDesktopChoice?.attemptId !== attempt.attemptId
+            || latest.unconfirmedDesktopChoice?.executor !== chosen) return;
+        // The live, exact attempt must still own the persisted draft. A same-
+        // executor retry, another view, or an unpersisted edit cannot be overwritten.
+        if (!ownsPersistedDesktopChoice(latest, attempt)) {
+          setChoiceStorageError(true);
+          return;
+        }
+        const resolved: GoalComposerDraft = {
+          ...latest,
           teamMode: false,
           executorKind: chosen,
           bindingRef: chosen === "codex" ? "" : bindingRef,
           desktopChoice: true,
-        });
+          unconfirmedDesktopChoice: undefined,
+          operationId: createOperationId(),
+        };
+        if (!persistDraft(resolved)) {
+          setChoiceStorageError(true);
+          return;
+        }
+        setBindingTouched(chosen !== "codex");
+        replaceDraft(resolved, false);
       },
     });
   }
@@ -445,7 +559,7 @@ export function GoalComposer({
       className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
       onSubmit={async (event) => {
         event.preventDefault();
-        if (!ready) return;
+        if (!ready || draftRef.current.unconfirmedDesktopChoice) return;
         const submitted: StartGoalInput = {
           objective: draftRef.current.objective.trim(),
           repository: draftRef.current.repository.trim(),
@@ -494,7 +608,7 @@ export function GoalComposer({
             // Safari reports the committing keydown with isComposing false and keyCode 229.
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
             event.preventDefault();
-            if (ready) event.currentTarget.form?.requestSubmit();
+            if (ready && !draftRef.current.unconfirmedDesktopChoice) event.currentTarget.form?.requestSubmit();
           }}
           placeholder={placeholder}
           rows={compact ? 1 : 2}
@@ -507,7 +621,7 @@ export function GoalComposer({
           status={assistantStatus ?? {}}
           executors={usableExecutors}
           selected={
-            draft.desktopChoice
+            !unconfirmedChoice && draft.desktopChoice
             && usableExecutors.some((item) => item.id === draft.executorKind)
             && (draft.executorKind === "opencode" || draft.executorKind === "codex" || Boolean(draft.bindingRef))
               ? draft.executorKind
@@ -536,23 +650,23 @@ export function GoalComposer({
                 assistant.reset();
                 const value = event.target.value;
                 if (!value) {
-                  setBindingTouched(false);
-                  editDraft({
+                  if (editDraft({
                     teamMode: draft.executorKind === "opencode",
                     bindingRef: "",
                     desktopChoice: showAssistants ? draft.desktopChoice : false,
-                  });
+                    ...(draft.executorKind === "opencode" && { unconfirmedDesktopChoice: undefined }),
+                  })) setBindingTouched(false);
                   return;
                 }
                 const group = modelGroups.find((item) => item.key === value);
                 const firstProvider = group?.providers[0];
                 if (!firstProvider) return;
-                setBindingTouched(true);
-                editDraft({
+                if (editDraft({
                   teamMode: false,
                   bindingRef: firstProvider.binding.bindingId,
                   desktopChoice: showAssistants ? draft.desktopChoice : false,
-                });
+                  unconfirmedDesktopChoice: undefined,
+                })) setBindingTouched(true);
               }}
             >
               <option value="">默认</option>
@@ -581,13 +695,13 @@ export function GoalComposer({
                 onChange={(event) => {
                   assistant.reset();
                   const value = event.target.value;
-                  if (!value) return;
-                  setBindingTouched(true);
-                  editDraft({
+                  if (!value || !activeModelGroup.providers.some((option) => option.binding.bindingId === value)) return;
+                  if (editDraft({
                     teamMode: false,
                     bindingRef: value,
                     desktopChoice: showAssistants ? draft.desktopChoice : false,
-                  });
+                    unconfirmedDesktopChoice: undefined,
+                  })) setBindingTouched(true);
                 }}
               >
                 {activeModelGroup.providers.map((option) => (
@@ -769,6 +883,18 @@ export function GoalComposer({
           {blockedReason}
         </p>
       ) : null}
+      {!compact && unconfirmedChoice && draft.teamMode && draft.executorKind === "opencode" && (
+        <div className="px-3 pb-2">
+          <button
+            type="button"
+            disabled={busy || selecting}
+            onClick={returnToAutomaticTeam}
+            className="text-xs font-medium text-ra-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+          >
+            继续使用自动分配
+          </button>
+        </div>
+      )}
       {bindingMissing ? (
         <p
           role="status"

@@ -141,6 +141,32 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("teamMode");
   });
 
+  it("retains an OpenCode model selected before desktop readiness and permits an intentional automatic team draft", async () => {
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    const view = renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    await user.type(screen.getByLabelText("描述最终目标"), "使用指定的 OpenCode 绑定");
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-model");
+    await user.selectOptions(screen.getByTestId("goal-composer-provider-select"), "paid-opencode");
+    const key = "nerelan.goal-composer.draft.v1";
+    const saved = window.sessionStorage.getItem(key);
+    // OpenCode is absent from the usable list; a ready Codex must not replace the pin.
+    view.rerender(<GoalComposer busy={false} onSubmit={onSubmit} assistantStatus={{ codex: "managed_login_ready" }} />);
+    expect(screen.getByTestId("goal-composer-provider-select")).toHaveValue("paid-opencode");
+    expect(screen.getByRole("button", { name: "Codex" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeDisabled();
+    expect(window.sessionStorage.getItem(key)).toBe(saved);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("自动选择执行方式与模型");
+    expect(JSON.parse(window.sessionStorage.getItem(key)!).operationId).not.toBe(JSON.parse(saved!).operationId);
+    await user.click(screen.getByRole("button", { name: "下一步，保存需求并查看计划" }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      executorKind: "opencode", teamMode: true, bindingRef: "",
+    }));
+  });
+
   it.each([
     ["available-opencode", "workbuddy · 免费"],
     ["unknown-opencode", "unpriced · 未知"],
