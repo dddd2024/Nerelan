@@ -209,14 +209,18 @@ def _local_once(control, task) -> bool:
     return _ordinary_local_goal(task, goal, load_project_workspaces(_registry()).get(task.repository))
 
 
-def _ordinary_local_goal(task, goal, entry) -> bool:
+def _ordinary_local_goal(task, goal, entry, *, approved_checks=()) -> bool:
+    from dataclasses import replace
     from .goal_service import GoalService
 
-    return bool(entry and entry.mode == "local" and goal.repository == task.repository
-                and goal.orchestration_mode in {"single", "agent_team"}
-                and len(goal.tasks) == 1 and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)
-                and (GoalService._normalize_task(goal.tasks[0], seq=0),)
-                == GoalService._derive_tasks(goal, goal.acceptance_criteria))
+    if (not entry or entry.mode != "local" or goal.repository != task.repository
+            or goal.orchestration_mode not in {"single", "agent_team"} or len(goal.tasks) != 1
+            or tuple(goal.acceptance_criteria) != GoalService._derive_acceptance(goal.objective)):
+        return False
+    expected, = GoalService._derive_tasks(goal, goal.acceptance_criteria)
+    if approved_checks:
+        expected = replace(expected, validation_checks=approved_checks)
+    return GoalService._normalize_task(goal.tasks[0], seq=0) == expected
 
 
 def desktop_owns_recovery(store, task_id: str) -> bool:
@@ -365,10 +369,34 @@ def _close_dead_attempt(control, claim, root) -> bool:
         return True
 
 
+def _published_checks_match(control, task, goal, run) -> bool:
+    """Re-observe the approved, already validated tree without executing a check."""
+    from .control_store import sha256_json
+    from .functional_validation import CONTRACT_CATEGORY, RESULT_CATEGORY, accepted_checkpoint_proof
+    from .goal_service import GoalService
+
+    artifact = {"goal_id": goal.id, "revision": goal.revision, "spec_markdown": goal.spec_markdown,
+                "plan_markdown": goal.plan_markdown, "tasks": list(goal.tasks),
+                "acceptance_criteria": list(goal.acceptance_criteria)}
+    plan = GoalService._normalize_task(goal.tasks[0], seq=0)
+    service = GoalService(store=control.task_store, control_store=control)
+    if (not plan.validation_checks or sha256_json(artifact) != goal.artifact_digest
+            or task.idempotency_key != f"goal:{goal.id}:r{goal.revision}:{plan.id}"
+            or not service._initial_contracts_match(task, goal, plan, {plan.id: plan}, task.branch)):
+        return False
+    for category, label in ((CONTRACT_CATEGORY, "approved_goal_checks"), (RESULT_CATEGORY, task.validation_command_id)):
+        if [e["label"] for e in task.evidence_refs if e["category"] == category] != [label]:
+            return False
+    proof = accepted_checkpoint_proof(task, control.task_store._get_durable_run(run["run_id"]))
+    return (proof.get("verified") is True and proof.get("passed") is True
+            and proof.get("lease_epoch") == run["lease_epoch"])
+
+
 def _settle_dead_success(control, claim, root, *, native_owner=None) -> bool:
     """Finish only accounting, with the matching once or strict native receipt."""
     from .control_store import OWNER_WINDOW_MODE, OWNER_WINDOW_RECEIPT, sha256_json
     from .durable_execution import _digest, _json_payload
+    from .functional_validation import FUNCTIONAL_COMMAND_ID, normalize_checks
     from .run_store import _utc_now_ms
     from .unknown_claim_isolation import held_task
     from .workspace_drift import _resolve_git_root
@@ -379,10 +407,11 @@ def _settle_dead_success(control, claim, root, *, native_owner=None) -> bool:
         conn = store._conn
         conn.execute("BEGIN IMMEDIATE")
         task = store.get_task(task_id)
+        checked = native_owner is None and task.validation_command_id == FUNCTIONAL_COMMAND_ID
         if (task.status != "READY_FOR_REVIEW" or task.orchestration_mode != "single"
                 or task.executor_kind not in {"codex", "claude_code"} or task.failure_classification
                 or task.failure_detail or not task.execution_id or task.validation_exit_code != 0
-                or task.validation_command_id != "git_diff_check"
+                or (task.validation_command_id != "git_diff_check" and not checked)
                 or not re.fullmatch("[0-9a-f]{64}", task.validation_output_digest)
                 or held_task(conn, task_id) or epoch != 1
                 or not conn.execute("SELECT 1 FROM platform_coordinator_claims WHERE task_id=? "
@@ -415,7 +444,8 @@ def _settle_dead_success(control, claim, root, *, native_owner=None) -> bool:
                 return False
         else:
             entry = load_project_workspaces(_registry()).get(task.repository)
-            if (not _ordinary_local_goal(task, goal, entry)
+            checks = normalize_checks(goal.tasks[0].get("validation_checks", ())) if checked else ()
+            if (not _ordinary_local_goal(task, goal, entry, approved_checks=checks)
                     or window.confirmation_mode != OWNER_WINDOW_MODE
                     or (window.status != "ACTIVE" and (window.status, window.stop_reason) != ("STOPPED", "once_expired"))
                     or window.capabilities != ("execute_task", "validate_task")):
@@ -494,13 +524,13 @@ def _settle_dead_success(control, claim, root, *, native_owner=None) -> bool:
             from .native_success_recovery import strict_success_still_current
             if not strict_success_still_current(control, claim, task, window, run, native_owner):
                 return False
+        elif checked and not _published_checks_match(control, task, goal, run):
+            return False
         control._finalize_task_claim(window_id=window.id, task_id=task_id, owner=owner, epoch=epoch,
             claim_status="COMPLETE", count_completion=True, receipt_reason="coordinator_claim_completed",
             receipt_result="success", in_transaction=True)
-    if native_owner is None:
-        control.refresh_goal_status(goal.id)
-    else:
-        control.refresh_goal_status(goal.id, expected_revision=goal.revision)
+    # Another connection can amend the Goal after the accounting commit.
+    control.refresh_goal_status(goal.id, expected_revision=goal.revision)
     return True
 
 
