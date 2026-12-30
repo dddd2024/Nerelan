@@ -2811,6 +2811,7 @@ def test_queued_quota_hold_has_one_read_only_explanation_before_dispatch(task_se
     ("SUPERSEDED", "ACTIVE", "INTERRUPTED", "dispatch_goal_ended"),
     ("SUPERSEDED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
     ("COMPLETED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("repair", "ACTIVE", "QUEUED", "quota_capacity"),
     ("new_revision", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
     ("RUNNING", "ACTIVE", "QUEUED", "quota_capacity"),
     ("RUNNING", "ACTIVE", "INTERRUPTED", None),
@@ -2826,6 +2827,9 @@ def test_waiting_rows_follow_their_own_goal_revision_and_window(
     window = _budget_window(_legacy_fixture_autonomy(store), policy_id="history", max_tokens=0, reservation=0)
     goal, task = _seed_goal_with_task(control, store, "dispatch")
     conn = store._conn
+    if goal_state == "repair":
+        conn.execute("UPDATE platform_goal_task_links SET plan_task_id='conflict-repair:fixture' WHERE task_id=?", (task.id,))
+        goal_state = "COMPLETED"
     conn.execute("UPDATE tasks SET status=?,executor_kind='opencode',binding_ref='held' WHERE id=?", (task_state, task.id))
     conn.execute("UPDATE platform_goals SET status=?,revision=?,window_id=? WHERE id=?",
                  ("RUNNING" if goal_state == "new_revision" else goal_state,

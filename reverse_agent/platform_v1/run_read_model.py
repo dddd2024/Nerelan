@@ -655,6 +655,7 @@ def dispatch_wait_reason(control: PlatformControlStore, task: Any) -> str:
             # As in stranded_goals, check expiry without expiring a window on GET.
             row = control._conn.execute(
                 "SELECT l.goal_revision,g.revision,g.status AS goal,w.status AS window_status,"
+                "l.plan_task_id LIKE 'conflict-repair:%' AS repair,"
                 "julianday(w.expires_at)<=julianday('now') AS expired,a.task_id AS admission,c.status AS claim "
                 "FROM tasks t LEFT JOIN platform_goal_task_links l ON l.task_id=t.id "
                 "LEFT JOIN platform_goals g ON g.id=l.goal_id "
@@ -665,14 +666,16 @@ def dispatch_wait_reason(control: PlatformControlStore, task: Any) -> str:
                 (task.id, task.execution_id, task.status, task.binding_ref)).fetchone()
             if not row or row["claim"] == "ACTIVE":
                 return ""
-            if (row["goal"] in {"SUPERSEDED", "COMPLETED", "INVALIDATED"}
+            # A separate conflict-repair attempt can follow ordinary goal completion.
+            if (row["goal"] in {"SUPERSEDED", "INVALIDATED"}
+                    or (row["goal"] == "COMPLETED" and not row["repair"])
                     or (row["revision"] is not None and row["goal_revision"] != row["revision"])):
                 return "dispatch_goal_ended"
             if task.status != "QUEUED" or row["claim"]:
                 return ""
-            if row["goal"] == "BLOCKED":
+            if row["goal"] == "BLOCKED" and not row["repair"]:
                 return "dispatch_goal_blocked"
-            if row["goal"] == "RUNNING" and (row["window_status"] != "ACTIVE" or row["expired"]):
+            if (row["goal"] == "RUNNING" or row["repair"]) and (row["window_status"] != "ACTIVE" or row["expired"]):
                 return "dispatch_window_inactive"
             hold = control.quota_hold(task.id) if row["admission"] and task.binding_ref else None
             if (isinstance(hold, dict) and hold.get("decision") == "quota_wait"
