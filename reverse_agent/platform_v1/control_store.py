@@ -3389,8 +3389,8 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     (task_id, window_id),
                 ).fetchall()
                 # Positive-identity Magpie reconciliation supersedes local UNKNOWN/PARTIAL
-                # rows of the same execution without double-counting (#1531). The canonical
-                # cleanup marker is a coverage gap, not a replacement for numeric usage.
+                # rows of the same execution without double-counting (#1531). Canonical
+                # owned CLI and managed-server cleanup markers are coverage gaps, not numeric usage.
                 magpie_execs = {
                     o["execution_id"]
                     for o in all_observations
@@ -3402,7 +3402,7 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     if o["execution_id"] not in magpie_execs
                     or o["source_kind"] == "magpie_measured"
                     or (o["source_kind"] == "cleanup_unconfirmed"
-                        and o["source_id"] == "owned-tree"
+                        and o["source_id"] in {"owned-tree", "managed-server"}
                         and o["status"] == "UNKNOWN"
                         and all(o[k] is None for k in (
                             "input_units", "output_units", "reasoning_units",
