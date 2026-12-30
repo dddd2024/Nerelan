@@ -102,6 +102,28 @@ describe("TasksPage authoritative task-state convergence", () => {
     expect(taskQuery.refetch).not.toHaveBeenCalled();
   });
 
+  it("refreshes a visible quota wait slowly and stops when the host finishes it", () => {
+    taskQuery.data = [makeTask("QUOTA_WAIT")];
+    const view = renderWithProviders(<TasksPage />, { initialEntries: ["/tasks"] });
+    expectSectionCount("section-needs-attention", 0);
+    act(() => { vi.advanceTimersByTime(14_999); });
+    expect(taskQuery.refetch).not.toHaveBeenCalled();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(taskQuery.refetch).toHaveBeenCalledTimes(1);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      act(() => { vi.advanceTimersByTime(30_000); });
+      expect(taskQuery.refetch).toHaveBeenCalledTimes(1);
+    } finally {
+      hidden.mockRestore();
+    }
+    taskQuery.data = [makeTask("READY_FOR_HUMAN")];
+    view.rerender(<TasksPage />);
+    expectSectionCount("section-needs-attention", 1);
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(taskQuery.refetch).toHaveBeenCalledTimes(1);
+  });
+
   it("reconciles authoritative task truth on focus, reconnect, and visibility changes", () => {
     taskQuery.data = [makeTask("READY_FOR_HUMAN")];
     renderWithProviders(<TasksPage />, { initialEntries: ["/tasks"] });
