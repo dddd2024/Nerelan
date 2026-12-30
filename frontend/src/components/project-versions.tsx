@@ -29,18 +29,26 @@ function versionRef(item: SavedVersion, repository: string) {
   return { taskId: item.task_id, repository, commitSha: item.commit_sha, baseSha: item.base_sha };
 }
 
-function VersionLinks({ item }: { item: SavedVersion }) {
+// The version may move between current and older; its receipt and link role
+// are stable. Do not use a row index, title, URL alone, or CSS selector input.
+function savedVersionFocus(item: SavedVersion, repo: string, role: "changes" | "request" | "record") {
+  return JSON.stringify([repo, item.task_id, item.commit_sha, item.base_sha, role, role === "request" ? item.goal_id : null]);
+}
+
+function VersionLinks({ item, repo }: { item: SavedVersion; repo: string }) {
   return <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ra-text-secondary">
     <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString("zh-CN", { hour12: false })}</time>
     <span>{item.file_count} 个文件</span>
-    <Link className="underline-offset-4 hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看改动</Link>
-    {item.goal_id && <Link className="underline-offset-4 hover:underline" to={detail(item)}>原需求</Link>}
+    <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "changes")}
+      className="underline-offset-4 hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看改动</Link>
+    {item.goal_id && <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "request")}
+      className="underline-offset-4 hover:underline" to={detail(item)}>原需求</Link>}
   </div>;
 }
 
 export function ProjectVersions({ project, desktop }: { project: RegisteredProject; desktop: boolean }) {
   const repo = project.repository;
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+  const { data, isPending, isError, refetch, isFetching } = useQuery({
     queryKey: projectVersionsKey(repo),
     queryFn: ({ signal }) => fetchProjectVersions(repo, signal),
     retry: false,
@@ -59,8 +67,9 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
         </button>
       } />
       <p className="-mt-5 mb-6 break-all text-xs text-ra-text-tertiary">{project.offlineApp ? "离线网页 · 保存在这台电脑上" : project.repoDir}</p>
-      {isLoading && <p role="status">正在读取本机保存记录…</p>}
-      {isError ? <p role="alert">暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
+      {/* A cold query can be pending but paused offline, with no request in flight. */}
+      {isPending && <p role="status" data-task-list-layout-incomplete>正在读取本机保存记录…</p>}
+      {isError ? <p role="alert" data-task-list-layout-incomplete>暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
         <div className="space-y-7" data-testid="project-versions">
           {data.unavailable > 0 && <p role="alert" className="text-sm text-ra-status-warning">有 {data.unavailable} 条保存记录暂时无法核对，已从可用版本中排除。</p>}
           <section aria-label="当前版本" className="rounded-2xl border border-ra-border bg-ra-base p-5 sm:p-6">
@@ -70,7 +79,7 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
                 <span className="border-l border-ra-border pl-2 text-xs text-ra-text-secondary">第 {current.number} 版</span>
               </h2>
               <p className="mt-3 break-words text-lg font-medium leading-7 text-ra-text">{title(current)}</p>
-              <VersionLinks item={current} />
+              <VersionLinks item={current} repo={repo} />
               {trialRows(current.trials).length > 0 ? <TrialReport rows={trialRows(current.trials)} /> :
               <p className="mb-4 mt-3 text-sm text-ra-text-secondary">{project.offlineApp ? "网页结构和脚本语法已通过检查。打开试用，看看功能是否符合预期。" : current.can_try ? "最近一次通过保存检查的版本。试用会打开单独的副本。" : "最近一次通过保存检查的版本。取出文件后可按项目说明打开。"}</p>}
               {desktop && <VersionActions key={current.task_id} view="current" offline={project.offlineApp} canTry={current.can_try === true}
@@ -110,7 +119,8 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
             {unverified.map(item => <div key={item.task_id} className="flex flex-wrap gap-3 py-3 text-sm">
               <span className="text-ra-text-tertiary">第 {item.number} 版</span>
               <span className="min-w-0 flex-1 break-words">{title(item)}</span>
-              <Link className="hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看记录</Link>
+              <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "record")}
+                className="hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看记录</Link>
             </div>)}
           </section>}
           {(original || older.length > 0) && <section aria-label="旧版本">
@@ -124,7 +134,7 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
                   <span className="text-xs text-ra-text-tertiary">第 {item.number} 版</span>
                   <p className="min-w-0 break-words text-sm font-medium">{title(item)}</p>
                 </div>
-                <VersionLinks item={item} />
+                <VersionLinks item={item} repo={repo} />
                 {desktop && <VersionActions view="older" receipt={versionRef(item, repo)} />}
               </div>)}
               {original && <div className="flex flex-wrap items-center justify-between gap-3 py-3">

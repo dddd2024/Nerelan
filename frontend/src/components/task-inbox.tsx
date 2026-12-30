@@ -43,7 +43,7 @@ interface TaskInboxProps {
 export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold }: TaskInboxProps) {
   if (isLoading) {
     return (
-      <div data-testid="task-inbox">
+      <div data-testid="task-inbox" data-task-list-layout-incomplete>
         <LoadingState label="加载任务中…" />
       </div>
     );
@@ -51,7 +51,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
 
   if (isError) {
     return (
-      <div data-testid="task-inbox">
+      <div data-testid="task-inbox" data-task-list-layout-incomplete>
         <ErrorState title="任务加载失败" error={error} onRetry={onRetry} />
       </div>
     );
