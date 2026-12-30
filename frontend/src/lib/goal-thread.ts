@@ -81,6 +81,16 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
   };
   const parts: Part[] = [{ type: "data-attempt", id: `${attempt.task_id}-header`, data: header }];
   const said = new Set<string>();
+  const reason = STOPPED.has(attempt.status) && !hostRetried(attempt.retry_reason)
+    ? failureText(attempt.failure, attempt.status) : undefined;
+  const superseded = attempt.index < step.attempts.length;
+  // The failure summary may have come from a different poll than these events.
+  // Only omit the newest reason if the displayed stop card covers that exact event.
+  const latestReason = [...attempt.events].reverse().find((event) =>
+    event.type === "EXECUTOR_FINISHED" || event.type === "VALIDATED");
+  const stopEventId = attempt.failure?.event_id;
+  const coveredReason = reason && !superseded && stopEventId && latestReason
+    && latestReason.id === stopEventId && latestReason.task_id === attempt.task_id ? latestReason : undefined;
   for (const event of meaningfulEvents(attempt.events)) {
     if (speech(event)) {
       const text = cleanSpeech(event.description);
@@ -88,6 +98,12 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
       if (/[\p{L}\p{N}]/u.test(text)) {
         parts.push({ type: "text", id: event.id, text });
         said.add(text);
+      }
+    } else if (event.type === "EXECUTOR_FINISHED" && event.category === "BLOCKED") {
+      const detail = (event.description ?? "").trim();
+      // Even an exact match may have different truncation/redaction in the summary.
+      if (detail && !(event === coveredReason && reason?.detail?.includes(detail))) {
+        parts.push({ type: "data-note", id: event.id, data: { text: `执行受阻：${detail}` } });
       }
     } else if (event.category === "DIAGNOSTIC") {
       parts.push({ type: "data-note", id: event.id, data: { text: eventDetail(event) || event.title } });
@@ -118,11 +134,10 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
   }
   // The agent's final answer is prose like the rest of its turn.
   if (attempt.summary) parts.push({ type: "text", text: cleanSpeech(attempt.summary) });
-  if (STOPPED.has(attempt.status) && !hostRetried(attempt.retry_reason)) {
-    const reason = failureText(attempt.failure, attempt.status);
+  if (reason) {
     const stop: AttemptStop = {
       ...reason, planTaskId: step.plan_task_id, checks: checkSummary(reason.detail),
-      superseded: attempt.index < step.attempts.length,
+      superseded,
     };
     parts.push({ type: "data-stop", id: `${attempt.task_id}-stop`, data: stop });
   }

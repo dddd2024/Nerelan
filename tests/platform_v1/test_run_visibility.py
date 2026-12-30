@@ -152,8 +152,10 @@ def test_goal_detail_says_why_a_task_stopped_and_lists_earlier_attempts(case, mo
 def test_latest_events_skips_action_evidence_and_filters_types():
     store = TaskStore()
     task = store.create_task(title="t")
-    store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="OpenCode CLI started")
+    started = store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="OpenCode CLI started")
     store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Executor action evidence", description="tool_use")
     assert store.latest_events(task.id)[0]["title"] == "OpenCode CLI started"
+    assert "id" not in store.latest_events(task.id)[0]
+    assert store.latest_events(task.id, types=("EXECUTOR_RUNNING",), include_id=True)[0]["id"] == started.id
     assert store.latest_events(task.id, types=("VALIDATED",)) == []
     assert len(store.latest_events(task.id, limit=10)) == 2  # DISCOVERED + started, evidence excluded
