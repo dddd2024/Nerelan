@@ -145,7 +145,22 @@ function hasFeedback(account: PoolAccount) {
   return Boolean(account.score && account.score.attempts > 0);
 }
 
-function AccountRow({ account, now, feedback }: { account: PoolAccount; now: number; feedback: boolean }) {
+function missingReading(account: PoolAccount) {
+  return account.health === "STALE" || account.health === "UNKNOWN";
+}
+
+function capacityLabel(pool: AccountPool, now: number) {
+  if (!pool.accounts.some(missingReading)) return untilLabel(pool.summary?.earliest_capacity_at, now);
+  // The aggregate can include a reset time from an expired observation.
+  const resets = pool.accounts.flatMap(account => !missingReading(account) && account.next_reset_at != null
+    && Number.isFinite(account.next_reset_at) ? [account.next_reset_at] : []);
+  return resets.length ? untilLabel(Math.min(...resets), now) : "未知";
+}
+
+function AccountRow({ account: observation, now, feedback }: { account: PoolAccount; now: number; feedback: boolean }) {
+  // Keep the historical observation intact. Only the two current-value
+  // columns lose their stale estimates. Cooldowns and holds still apply.
+  const account = missingReading(observation) ? { ...observation, headroom_pct: null, next_reset_at: null } : observation;
   const health = HEALTH[account.health];
   return (
     <tr data-testid={`pool-account-${account.provider ?? account.account_ref}`} className="border-t border-ra-border">
@@ -162,6 +177,8 @@ function AccountRow({ account, now, feedback }: { account: PoolAccount; now: num
           <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", health.dot)} />
           {health.label}
         </span>
+        {observation.health === "STALE" && observation.headroom_pct != null && Number.isFinite(observation.headroom_pct)
+          && <span className="block text-xs tabular-nums text-ra-text-tertiary">上次读数 {Math.round(observation.headroom_pct)}%</span>}
         {account.weekly_pace ? (
           <span
             data-testid={`pool-pace-${account.provider ?? account.account_ref}`}
@@ -298,7 +315,7 @@ export function AccountsPage() {
               <Stat
                 testId="pool-next-capacity"
                 label="最早恢复"
-                value={untilLabel(pool.summary?.earliest_capacity_at, now)}
+                value={capacityLabel(pool, now)}
               />
             </div>
             <p className="text-xs text-ra-text-secondary">
