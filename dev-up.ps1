@@ -125,40 +125,30 @@ function Fail-Closed([string]$msg) {
 }
 
 function Find-Executable([string]$name) {
-  $exts = @($env:PATHEXT -split ";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
   $searchExts = @()
-  foreach ($ext in $exts) {
-    $e = if ($ext.StartsWith('.')) { $ext } else { ".$ext" }
-    $searchExts += $e
+  foreach ($suffix in (($env:PATHEXT -split ";") + @(".cmd", ".ps1", ".bat", ".exe", ".com"))) {
+    if ([string]::IsNullOrWhiteSpace($suffix)) { continue }
+    $ext = if ($suffix.StartsWith('.')) { $suffix } else { ".$suffix" }
+    if ($ext -notin $searchExts) { $searchExts += $ext }
   }
-  $searchExts += @(".cmd", ".ps1", ".bat", ".exe", ".com", "")
-
-  $candidates = @($env:PATH -split ";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-  $candidates += @((Get-Location).Path)
-
+  $searchExts += ""
+  $cwd = (Get-Location).Path
+  $candidates = @($env:PATH -split ";") + @($cwd)
   foreach ($dir in $candidates) {
+    if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+    # File.Exists avoids a PowerShell provider lookup for every PATH x PATHEXT miss.
+    $base = $dir.Trim('"')
+    if (![IO.Path]::IsPathRooted($base)) { $base = [IO.Path]::Combine($cwd, $base) }
     foreach ($ext in $searchExts) {
-      $candidate = Join-Path $dir "${name}${ext}"
-      if (Test-Path -LiteralPath $candidate) {
-        return (Get-Item -LiteralPath $candidate).FullName
-      }
+      $candidate = [IO.Path]::Combine($base, "$name$ext")
+      if ([IO.File]::Exists($candidate)) { return (Get-Item -LiteralPath $candidate).FullName }
     }
   }
 
   $found = Get-Command -Name $name -CommandType Application, Filter, Function, Cmdlet, ExternalScript -ErrorAction SilentlyContinue
   if ($found) {
     if ($found -is [array] -and $found.Length -gt 0) { $found = $found[0] }
-    $source = $found.Source
-    if ($source -match '\.(ps1|cmd|bat|exe|com)$') { return $source }
-    foreach ($dir in $candidates) {
-      foreach ($ext in $searchExts) {
-        $candidate = Join-Path $dir "${name}${ext}"
-        if (Test-Path -LiteralPath $candidate) {
-          return (Get-Item -LiteralPath $candidate).FullName
-        }
-      }
-    }
-    return $source
+    return $found.Source
   }
   return $null
 }
