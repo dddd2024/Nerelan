@@ -106,6 +106,22 @@ describe("start card", () => {
     await waitFor(() => expect(activate).toHaveBeenCalledWith(CARD.request, "a".repeat(64)));
   });
 
+  it.each(["stale_claims_pending", "stale_claims_retired"])("does not claim preflight has cleared old occupancy (%s)", async (warning) => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS,
+      warnings: [{ warning, detail: "historical claim warning" }] });
+    const activate = vi.spyOn(client, "activateOwnerWindow");
+    renderWithProviders(<StartCard goal={GOAL} />);
+    const details = await screen.findByTestId("start-warning-stale-claims");
+    expect(details.querySelector("summary")).toHaveTextContent("历史过期占用仍有记录");
+    expect(details).not.toHaveTextContent("已清理");
+    expect(details).toHaveTextContent("预检尚未核销");
+    expect(details).toHaveTextContent("额度未核实，不代表退款");
+    expect(details).not.toHaveAttribute("open");
+    expect(screen.getByTestId("start-button")).toBeEnabled();
+    expect(activate).not.toHaveBeenCalled();
+  });
+
   it("names a failed check in plain words and keeps Start disabled", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, checks: [

@@ -730,10 +730,11 @@ class OwnerWindowAdmission:
                 add("active_window", "", f"appending to {target.id}" if target is not None
                     else f"separate run beside {len(windows)} active runs" if separate and windows else "none")
             if holds["stale"]:
-                warnings.append({"warning": "stale_claims_retired",
-                                 "detail": f"{holds['stale']} expired claims of closed windows no longer hold "
-                                           "admission; those without unknown outside effects are retired, their "
-                                           "attempts abandoned and their usage counted as unknown"})
+                warnings.append({"warning": "stale_claims_pending",
+                                 "detail": f"{holds['stale']} expired claims of closed windows remain ACTIVE "
+                                           "and no longer hold admission; a confirmed new window may retire "
+                                           "eligible claims, while claims with unknown outside effects stay ACTIVE; "
+                                           "retired claims retain unknown usage (no refund)"})
             if held:
                 add("goals", "skipped_while_claims_hold")
             else:

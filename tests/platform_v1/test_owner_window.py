@@ -1163,12 +1163,41 @@ class TestAdmission:
         with control._lock:
             assert control._stale_claim_unknown_locked(task.id, old.id, 10 ** 15)
 
+    @pytest.mark.parametrize("task_status, recorded", [("READY_FOR_REVIEW", True), ("INTERRUPTED", False)])
+    def test_preflight_reports_stale_claims_before_any_reconciliation(self, setup, task_status, recorded):
+        old, task = self.stale_claim(setup, task_status=task_status, recorded=recorded)
+        conn = setup.db._conn
+        conn.execute(
+            "INSERT INTO platform_budget_reservations (task_id, claim_epoch, window_id, reserved_token_units, "
+            "reserved_cost_micro_units, state, created_at, updated_at) VALUES (?, 1, ?, 0, 0, 'ACTIVE', '', '')",
+            (task.id, old.id))
+        next_goal = setup.planned("b", "codex", "pinned")
+
+        def snapshot():
+            return {table: [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                    for table in ("platform_coordinator_claims", "platform_budget_reservations",
+                                  "platform_operation_receipts", "platform_autonomous_windows")}
+
+        before = snapshot()
+        report = setup.host._owner_window_admission.preflight([next_goal.id], **REQUEST)
+        assert report["ok"] is True, report["checks"]
+        assert [w["warning"] for w in report["warnings"]] == ["stale_claims_pending"]
+        detail = report["warnings"][0]["detail"]
+        assert "1 expired" in detail and "remain ACTIVE" in detail
+        assert "eligible claims" in detail and "unknown outside effects" in detail
+        assert "unknown usage" in detail and "no refund" in detail
+        assert snapshot() == before
+        assert before["platform_coordinator_claims"][0]["status"] == "ACTIVE"
+        assert before["platform_budget_reservations"][0]["state"] == "ACTIVE"
+        assert before["platform_budget_reservations"][0]["observed_token_units"] is None
+        assert before["platform_budget_reservations"][0]["observed_cost_micro_units"] is None
+
     def test_a_stale_claim_of_a_closed_window_is_retired_by_the_next_window(self, setup):
         old, task = self.stale_claim(setup)
         b = setup.planned("b", "codex", "pinned")
         report = setup.host._owner_window_admission.preflight([b.id], **REQUEST)
         assert report["ok"] is True, report["checks"]
-        assert [w["warning"] for w in report["warnings"]] == ["stale_claims_retired"]
+        assert [w["warning"] for w in report["warnings"]] == ["stale_claims_pending"]
         window, _ = admit(setup.host, (b.id,))
         assert window.status == "ACTIVE"
         claim = setup.db._conn.execute("SELECT status FROM platform_coordinator_claims WHERE task_id = ?",
