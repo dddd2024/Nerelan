@@ -7,8 +7,13 @@ if ($VerifyListeners) {
     . (Join-Path $repo "dev-down.ps1") -RepoDir $repo -FunctionsOnly
     Initialize-OwnedJobType
     $record = Get-Content -Raw -Encoding UTF8 -LiteralPath $pidFile | ConvertFrom-Json
-    $listeners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 4517,9265,9266 -State Listen -ErrorAction Stop)
-    if ($listeners.Count -ne 3 -or @($record.children).Count -ne 2) { throw "Incomplete daily stack" }
+    if (@($record.children).Count -ne 2) { throw "Incomplete daily stack" }
+    $native = [NerelanOwnedJob].GetMethod("LoopbackPid")
+    if (!$native) {
+        # Older verified checkouts retain their original listener check.
+        $listeners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 4517,9265,9266 -State Listen -ErrorAction Stop)
+        if ($listeners.Count -ne 3) { throw "Incomplete daily stack" }
+    }
     foreach ($name in @("combined-trusted-host","frontend-vite")) {
         $children = @($record.children | Where-Object name -eq $name)
         if ($children.Count -ne 1 -or !$children[0].wrapped) { throw "Unknown process record" }
@@ -18,9 +23,15 @@ if ($VerifyListeners) {
         try {
             $ports = if ($name -eq "frontend-vite") { 4517 } else { 9265,9266 }
             foreach ($port in $ports) {
-                $listener = @($listeners | Where-Object LocalPort -eq $port)
-                if ($listener.Count -ne 1) { throw "Unknown listener" }
-                $owner = Get-Process -Id $listener[0].OwningProcess -ErrorAction Stop
+                if ($native) {
+                    $ownerId = [NerelanOwnedJob]::LoopbackPid($port)
+                } else {
+                    $listener = @($listeners | Where-Object LocalPort -eq $port)
+                    if ($listener.Count -ne 1) { throw "Unknown listener" }
+                    $ownerId = $listener[0].OwningProcess
+                }
+                if (!$ownerId) { throw "Unknown listener" }
+                $owner = Get-Process -Id $ownerId -ErrorAction Stop
                 if (-not [NerelanOwnedJob]::Contains($job,$owner)) { throw "Wrong service on daily port" }
             }
         } finally { [NerelanOwnedJob]::Close($job) }

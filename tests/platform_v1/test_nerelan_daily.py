@@ -251,3 +251,15 @@ def test_stop_receipt_rejects_incomplete_or_foreign_groups(installed, monkeypatc
     launcher.atomic(d.runtime, cleanup_record(d, 1))
     monkeypatch.setattr(d, "running", lambda sha: {"client_ui_ready": True})
     assert not d.stopped(a)
+
+def test_checkout_rejects_branch_with_identical_head_and_untracked_files(installed):
+    d, (a, _), _ = installed
+    assert d.checkout() == a
+    d.git("switch", "-c", "trial/not-detached")
+    with pytest.raises(launcher.Refused):
+        d.status()
+    d.git("switch", "--detach", a)
+    (d.repo / "untracked").write_text("keep", encoding="utf8")
+    with pytest.raises(launcher.Refused):
+        d.status()
+    assert (d.repo / "untracked").read_text(encoding="utf8") == "keep"
