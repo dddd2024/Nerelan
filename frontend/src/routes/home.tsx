@@ -280,7 +280,7 @@ export function HomePage() {
           >
             {resetSignal}
           </p>}
-          <ProjectLinks projects={projects} />
+          <ProjectLinks projects={projects} desktop={canChooseLocal} />
 
           {((!projects.length && (!canChooseLocal || !goalsQuery.isSuccess)) || recent.length > 0 || goalsQuery.isError) && <section
             data-testid="recent-goals-section"

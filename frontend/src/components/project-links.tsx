@@ -3,6 +3,7 @@ import { Link, useLocation } from "react-router";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { localProjects, type RegisteredProject } from "@/lib/project-client";
 import { taskProjectHref } from "@/lib/task-project";
+import { SavedToolRow } from "@/components/saved-tool-row";
 import { cn } from "@/lib/cn";
 
 export function projectName(project: RegisteredProject) {
@@ -23,17 +24,24 @@ export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject
   return { projects, remaining: goals.filter(goal => !ids.has(goal.repository)) };
 }
 
-export function ProjectLinks({ projects, compact = false }: { projects: RegisteredProject[]; compact?: boolean }) {
+export function ProjectLinks({ projects, compact = false, desktop = false }: {
+  projects: RegisteredProject[]; compact?: boolean; desktop?: boolean;
+}) {
   const location = useLocation();
   const selected = new URLSearchParams(location.search).get("repository");
   if (!projects.length) return null;
   return (
     <section aria-label="本机项目" className={compact ? "mb-4" : "mt-7"}>
       <h2 className={cn("px-2.5 py-1.5 font-medium text-ra-text-tertiary", compact ? "text-[11px]" : "text-xs")}>本机项目</h2>
-      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : "max-h-72 divide-y divide-ra-border/60")}>
+      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : desktop && projects.some(item => item.offlineApp)
+        ? "max-h-72 space-y-2 p-0.5" : "max-h-72 divide-y divide-ra-border/60")}>
         {projects.map(project => {
           const name = projectName(project);
           const duplicate = projects.some(other => other !== project && projectName(other) === name);
+          if (desktop && !compact && project.offlineApp && project.mode === "local") {
+            return <SavedToolRow key={project.repository} repository={project.repository}
+              name={name} location={duplicate ? project.repoDir : undefined} />;
+          }
           return (
             <Link key={project.repository} to={taskProjectHref(project.repository)!} title={project.repoDir}
               aria-current={selected === project.repository ? "page" : undefined}
