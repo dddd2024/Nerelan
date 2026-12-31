@@ -348,9 +348,10 @@ function PlanStart({ goal, localFolder }: StartProps) {
             </p>
           ) : null}
           {report.warnings?.filter((warning) => warning.warning !== "research_goal_local_only" || offerTrial).map((warning) => (
-            warning.warning === "stale_claims_retired" ? (
+            (warning.warning === "stale_claims_pending" || warning.warning === "stale_claims_retired") ? (
               <details key={`${warning.warning}-${warning.goal_id ?? ""}`} data-testid="start-warning-stale-claims" className="text-xs text-ra-text-tertiary">
-                <summary className="cursor-pointer select-none">已清理历史过期占用，不会影响本次启动（技术详情）</summary>
+                <summary className="cursor-pointer select-none">历史过期占用仍有记录（这些占用不阻挡启动）</summary>
+                <p className="mt-1">预检尚未核销旧占用；仅在确认启动后处理符合条件的记录，仍有不明外部影响的记录继续保留。额度未核实，不代表退款。</p>
                 <p className="mt-1 break-all">{warning.detail ?? warning.warning}</p>
               </details>
             ) : (
