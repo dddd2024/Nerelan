@@ -31,7 +31,7 @@ import {
 } from "@/lib/platform-client";
 import { useGoal } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
-import { runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
+import { dispatchInactive, runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
 import { displayTitle } from "@/lib/display-title";
 import { cleanIssueTitle, taskTitle } from "@/lib/goal-view";
 import { modelChoice, tidyDetail } from "@/lib/run-explain";
@@ -731,6 +731,10 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
   );
 }
 
+function inactiveDispatch(run: PlatformAgentRun) {
+  return (run.status === "QUEUED" || run.status === "INTERRUPTED") && dispatchInactive(run.dispatch_wait);
+}
+
 function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; filesLoaded: boolean }) {
   const [activityExpanded, setActivityExpanded] = useState(false);
   const recentEvents = run.activity ?? run.events ?? [];
@@ -761,7 +765,7 @@ function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; f
         <h3 id={`run-overview-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">运行概览</h3>
         <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
           <div><dt className="text-ra-text-tertiary">当前阶段</dt><dd className="mt-1 text-ra-text-secondary">{executionStageLabel(run.stage)}</dd></div>
-          <div><dt className="text-ra-text-tertiary">活跃状态</dt><dd className="mt-1"><span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))}>{livenessLabel(livenessKey(run.liveness))}</span></dd></div>
+          {!inactiveDispatch(run) && <div><dt className="text-ra-text-tertiary">活跃状态</dt><dd className="mt-1"><span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))}>{livenessLabel(livenessKey(run.liveness))}</span></dd></div>}
           <div><dt className="text-ra-text-tertiary">当前 Agent</dt><dd className="mt-1 inline-flex items-center gap-1.5 text-ra-text-secondary"><UserRound className="h-3.5 w-3.5" aria-hidden="true" />{agentLabel(currentAgent)}</dd></div>
           <div><dt className="text-ra-text-tertiary">最近活动</dt><dd className="mt-1 inline-flex items-center gap-1.5 text-ra-text-secondary"><Clock3 className="h-3.5 w-3.5" aria-hidden="true" />{lastActivityAt(run) ? relativeTime(lastActivityAt(run)) : "未知"}</dd></div>
         </dl>
@@ -829,7 +833,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           a bordered pill made a plain fact look like a status. Only the
           tone-carrying liveness value keeps a pill (`#448` §12: no chips as a
           substitute for hierarchy). */}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs"><span className="text-ra-text-secondary">阶段：{executionStageLabel(run.stage)}</span><span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))} data-testid={`run-liveness-${run.task_id}`}>活跃度：{livenessLabel(livenessKey(run.liveness))}</span><span className="inline-flex items-center gap-1 text-ra-text-secondary" data-testid={`run-agent-${run.task_id}`}><UserRound className="h-3.5 w-3.5" aria-hidden="true" />{agentLabel(currentAgent)}</span>{lastActivityAt(run) ? <span className="text-ra-text-tertiary">最近活动 {relativeTime(lastActivityAt(run))}</span> : null}</div>
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs"><span className="text-ra-text-secondary">阶段：{executionStageLabel(run.stage)}</span>{!inactiveDispatch(run) && <span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))} data-testid={`run-liveness-${run.task_id}`}>活跃度：{livenessLabel(livenessKey(run.liveness))}</span>}<span className="inline-flex items-center gap-1 text-ra-text-secondary" data-testid={`run-agent-${run.task_id}`}><UserRound className="h-3.5 w-3.5" aria-hidden="true" />{agentLabel(currentAgent)}</span>{lastActivityAt(run) ? <span className="text-ra-text-tertiary">最近活动 {relativeTime(lastActivityAt(run))}</span> : null}</div>
       {currentActivity ? (
         <div className="mt-3 border-t border-ra-border/60 pt-3" data-testid={`run-current-activity-${run.task_id}`}>
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -844,10 +848,10 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                 (the mock fixtures carry real ones, e.g. "运行集成测试") is still
                 shown in full next to the label. */}
             {activityTitleRestatesCategory(currentActivity.category, currentActivity.title) ? (
-              <span className="font-medium text-ra-text-secondary">当前活动：{activityCategoryLabel(currentActivity.category)}</span>
+              <span className="font-medium text-ra-text-secondary">{inactiveDispatch(run) ? "上次活动" : "当前活动"}：{activityCategoryLabel(currentActivity.category)}</span>
             ) : (
               <>
-                <span className="font-medium text-ra-text-secondary">当前活动：{currentActivity.title}</span>
+                <span className="font-medium text-ra-text-secondary">{inactiveDispatch(run) ? "上次活动" : "当前活动"}：{currentActivity.title}</span>
                 <span className="text-ra-text-tertiary">· {activityCategoryLabel(currentActivity.category)}</span>
               </>
             )}
@@ -1010,6 +1014,12 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           </p>
         ) : null}
       </section>
+      {run.status === "QUEUED" && run.dispatch_wait === "quota_capacity" ? (
+        <p className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation("dispatch_quota_wait")}</p>
+      ) : null}
+      {run.dispatch_wait && inactiveDispatch(run) ? (
+        <p className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.dispatch_wait)}</p>
+      ) : null}
       {run.failure_classification ? <p title={run.failure_classification} data-testid={`run-failure-${run.task_id}`} className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation(run.failure_classification)}</p> : null}
       {run.budget?.stop_reason ? <p title={run.budget.stop_reason} data-testid={`run-stop-reason-${run.task_id}`} className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.budget.stop_reason)}</p> : null}
       <RunDetail run={run} open={open} />

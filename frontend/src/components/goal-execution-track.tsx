@@ -6,12 +6,14 @@ import { EXECUTOR_LABELS } from "@/components/goal-progress";
 import { goalObservation } from "@/components/goal-timeline";
 import { failureText, meaningfulEvents, modelName, readableAgent } from "@/lib/run-explain";
 import { stepTitle } from "@/lib/goal-view";
+import { formatRelativeTime } from "@/lib/format";
 import { activityCategoryLabel, activityTitleRestatesCategory, livenessLabel } from "@/lib/run-vocabulary";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import "./goal-execution-track.css";
 
 interface Props {
   steps: PlatformTimelineStep[];
+  compact?: boolean;
   plan?: Array<{ id: string; dependencies: string[] }>;
   roles: Map<string, string>;
   observationFresh: boolean;
@@ -281,7 +283,7 @@ function useReducedMotion() {
 /** A read-only execution scorecard: actual ordered steps, no invented
  * dependencies, estimated percent, agents or activity. Motion is restricted to
  * a recent active observation; it never indicates acceptance. */
-export function GoalExecutionTrack({ steps, plan, roles, observationFresh, observedAt, motionScope = "", recoveringTaskId, hasTimeline, now, onCollapse, collapseRef }: Props) {
+export function GoalExecutionTrack({ steps, plan, roles, observationFresh, observedAt, motionScope = "", recoveringTaskId, hasTimeline, now, onCollapse, collapseRef, compact = false }: Props) {
   const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
   const [, setExpiryTick] = useState(0);
   const [view, setView] = useState<"rail" | "map" | null>(null);
@@ -341,7 +343,9 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
     const visibleEvents = new Set(meaningfulEvents(events));
     const event = events.filter(e => visibleEvents.has(e) || isWork(e)
       || (e.category === "CHECKPOINT" && e.type !== "QUEUE_CANCELLED" && e.title)).at(-1);
-    const agent = [attempt?.executor_kind && (EXECUTOR_LABELS[attempt.executor_kind] ?? attempt.executor_kind), modelName(attempt?.binding_ref)]
+    const executor = compact && attempt?.executor_kind === "deterministic_fixture" ? "演示"
+      : attempt?.executor_kind && (EXECUTOR_LABELS[attempt.executor_kind] ?? attempt.executor_kind);
+    const agent = [executor, modelName(attempt?.binding_ref)]
       .filter(Boolean).join(" · ");
     return { step, index, attempt, raw, status, live, event, agent, work };
   });
@@ -388,6 +392,8 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
     const inColumn = graph?.nodes.filter(other=>other.col===node.col).length ?? 1;
     return MAP_RULER+node.row*(NODE_H+ROW_GAP)+(graph ? (graph.rows-inColumn)*(NODE_H+ROW_GAP)/2 : 0);
   };
+  const collapse = onCollapse && <button type="button" className="track-collapse" ref={collapseRef} aria-expanded="true"
+    aria-controls="goal-track-content" onClick={onCollapse} title="收起执行轨迹" aria-label="收起执行轨迹"><ChevronUp size={18} aria-hidden="true"/></button>;
   const renderNode = ({ step, index, attempt, status, live, raw, agent, event }: typeof rows[number]) => {
     // Fresh blocked liveness can precede terminal raw status. Use the danger
     // color immediately but leave raw status and aggregate stopped count intact.
@@ -438,20 +444,33 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
                   <span className="track-number">{String(index + 1).padStart(2, "0")}</span>
                 </div>
                 <div className="track-body">
-                  <div className="track-state"><span title={label}>{label}</span>{attempt && step.attempts.length > 1 && <span>{step.attempts.length} 次</span>}</div>
-                  <h3 title={stepTitle(step.title,roles.get(step.plan_task_id)??step.plan_task_id)}>{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</h3>
-                  <p className="track-agent" title={agent || undefined}>{agent || "执行器尚未记录"}</p>
+                  {compact ? (
+                    <div className="track-state" aria-live="polite">
+                      <Icon size={16} aria-hidden="true" />
+                      <span className="truncate text-ra-text" title={agent}>{agent || "执行器尚未记录"}</span>
+                      {raw !== "QUEUED" && <span>{label}</span>}
+                      {attempt?.started_at && <time dateTime={attempt.started_at}>{formatRelativeTime(attempt.started_at)}创建</time>}
+                    </div>
+                  ) : <>
+                    <div className="track-state"><span title={label}>{label}</span>{attempt && step.attempts.length > 1 && <span>{step.attempts.length} 次</span>}</div>
+                    <h3 title={stepTitle(step.title,roles.get(step.plan_task_id)??step.plan_task_id)}>{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</h3>
+                    <p className="track-agent" title={agent || undefined}>{agent || "执行器尚未记录"}</p>
+                  </>}
+                  {compact && (!hasTimeline || !fresh) && <p role="status" className="track-observation">
+                    {hasTimeline ? "显示上次记录 · 暂未确认最新状态" : "尚未取得执行明细"}
+                  </p>}
                   {detail && <p className="track-observation text-ra-status-error" title={`${detail.label} ${detail.nextStep}`}>{detail.label}{detail.nextStep ? ` · ${detail.nextStep}` : ""}</p>}
-                  {!detail && event && (
+                  {!detail && event && !(compact && event.type === "EXECUTOR_PROGRESS" && event.progress_kind === "text") && (
                     <div className="track-observation" key={event.id} data-testid={`execution-observation-${step.plan_task_id}`}>
                       <span className={event.category === "READ" || event.category === "EDIT" ? "truncate" : undefined} title={eventName}>{eventName}</span>
                       <span title={observed}>{observed}</span>
                     </div>
                   )}
-                  {attempt && !detail && !event && <p className="track-observation">暂无本次活动明细</p>}
+                  {!compact && attempt && !detail && !event && <p className="track-observation">暂无本次活动明细</p>}
                   {attempt && <div className="track-actions">
                     <Link to={`/runs?task=${encodeURIComponent(attempt.task_id)}`} aria-label={`查看第 ${index + 1} 步运行记录`}>运行记录 <ArrowUpRight size={12} aria-hidden="true"/></Link>
                     {attempt.changed_files?.length > 0 && <Link to={`/tasks/${encodeURIComponent(attempt.task_id)}`}><FileCode2 size={13} aria-hidden="true"/> {attempt.changed_files.length} 个文件</Link>}
+                    {compact && collapse}
                   </div>}
                 </div>
               </li>
@@ -459,9 +478,10 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
   };
   return (
     <section ref={stageRef} className="goal-execution-track"
+      data-compact={compact ? "" : undefined}
       data-single={rows.length === 1 && !mapMode && (!plan || plan.length <= 1) ? "" : undefined}
       data-view={mapMode ? "map" : "rail"} aria-label="执行轨迹" data-testid="goal-execution-track">
-      <header className="track-heading">
+      {!compact && <header className="track-heading">
         <div className="track-heading-label">
           <span className="track-mark" aria-hidden="true"><Activity size={19} strokeWidth={1.7}/></span>
           <div>
@@ -474,9 +494,9 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
           {completed.length > 0 && <span>{completed.length}/{rows.length} 步执行结束{completed.every(row => row.step.local_save) ? "，已保存" : "，待审查"}</span>}
           {demoCompleted.length > 0 && <span>{demoCompleted.length} 步演示结束</span>}
           {stopped.length > 0 && <span className="text-ra-status-error">{stopped.length} 步停止</span>}
-          {onCollapse && <button type="button" className="track-collapse" ref={collapseRef} aria-expanded="true" aria-controls="goal-track-content" onClick={onCollapse} title="收起执行轨迹" aria-label="收起执行轨迹"><ChevronUp size={18} aria-hidden="true"/></button>}
+          {collapse}
         </div>
-      </header>
+      </header>}
       {!mapAvailable && plan?.some(task=>Array.isArray(task.dependencies)&&task.dependencies.length>0) &&
         <p className="track-fallback-note">计划依赖图暂不适合完整展示，使用步骤轨迹。</p>}
       {mapAvailable && <div className="track-view-options">

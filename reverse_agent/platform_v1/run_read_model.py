@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
@@ -645,6 +646,48 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def dispatch_wait_reason(control: PlatformControlStore, task: Any) -> str:
+    """Explain an idle row without changing its task, window or admission."""
+    if task.status not in {"QUEUED", "INTERRUPTED"} or task.failure_classification:
+        return ""
+    try:
+        with control._lock:
+            # Old links and holds survive goal edits and window closure.
+            # As in stranded_goals, check expiry without expiring a window on GET.
+            row = control._conn.execute(
+                "SELECT l.goal_revision,g.revision,g.status AS goal,w.status AS window_status,"
+                "l.plan_task_id LIKE 'conflict-repair:%' AS repair,"
+                "julianday(w.expires_at)<=julianday('now') AS expired,a.task_id AS admission,c.status AS claim "
+                "FROM tasks t LEFT JOIN platform_goal_task_links l ON l.task_id=t.id "
+                "LEFT JOIN platform_goals g ON g.id=l.goal_id "
+                "LEFT JOIN platform_autonomous_windows w ON w.id=g.window_id "
+                "LEFT JOIN platform_quota_admissions a ON a.task_id=t.id AND a.binding_ref=t.binding_ref "
+                "LEFT JOIN platform_coordinator_claims c ON c.task_id=t.id "
+                "WHERE t.id=? AND t.execution_id=? AND t.status=? AND t.binding_ref=?",
+                (task.id, task.execution_id, task.status, task.binding_ref)).fetchone()
+            if not row or row["claim"] == "ACTIVE":
+                return ""
+            # A separate conflict-repair attempt can follow ordinary goal completion.
+            if (row["goal"] in {"SUPERSEDED", "INVALIDATED"}
+                    or (row["goal"] == "COMPLETED" and not row["repair"])
+                    or (row["revision"] is not None and row["goal_revision"] != row["revision"])):
+                return "dispatch_goal_ended"
+            if task.status != "QUEUED" or row["claim"]:
+                return ""
+            if row["goal"] == "BLOCKED" and not row["repair"]:
+                return "dispatch_goal_blocked"
+            if (row["goal"] == "RUNNING" or row["repair"]) and (row["window_status"] != "ACTIVE" or row["expired"]):
+                return "dispatch_window_inactive"
+            hold = control.quota_hold(task.id) if row["admission"] and task.binding_ref else None
+            if (isinstance(hold, dict) and hold.get("decision") == "quota_wait"
+                    and hold.get("reason") == "quota_capacity"):
+                return "quota_capacity"
+    except (sqlite3.Error, TaskStoreError, AttributeError, TypeError, ValueError):
+        # A missing or malformed diagnostic must not hide the task itself.
+        return ""
+    return ""
+
+
 class RunReadModel:
     """Derived listing/detail over TaskStore; read-only by construction."""
 
@@ -880,12 +923,14 @@ class RunReadModel:
         current_activity = projected_events[-1] if projected_events else None
         validation = self._validation(task)
         usage = self.store.usage_summary(task.id, separate_overlapping_sources=True)
+        wait = dispatch_wait_reason(self.control_store, task)
         return {
             "task_id": task.id,
             "title": _safe_text(task.title),
             "repository": _safe_text(task.repository),
             "status": task.status,
             "state": backend_status_to_frontend_state(task.status),
+            **({"dispatch_wait": wait} if wait else {}),
             "executor_kind": task.executor_kind,
             "orchestration_mode": task.orchestration_mode,
             "created_at": task.created_at,

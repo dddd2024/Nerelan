@@ -134,7 +134,8 @@ const STATE_TEXT: Record<AttemptHeader["state"], [string, string]> = {
 function AttemptHeaderPart(props: DataMessagePartProps) {
   const data = props.data as AttemptHeader;
   const [label, tone] = STATE_TEXT[data.state];
-  const { compactResult } = useContext(ThreadContext);
+  const { compactResult, singleActive, showTrace } = useContext(ThreadContext);
+  if (singleActive && (showTrace || data.state === "queued")) return null;
   if (compactResult && data.state === "done" && data.attempts === 1) return (
     <div className="mb-2 text-sm font-medium text-ra-text" data-testid="thread-attempt-header">
       {data.agent || data.step}
@@ -142,9 +143,9 @@ function AttemptHeaderPart(props: DataMessagePartProps) {
   );
   return (
     <div className="mb-3 flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-ra-border pb-2 text-[13px] text-ra-text-tertiary" data-testid="thread-attempt-header">
-      <span className="text-[16px] font-medium text-ra-text">{data.step}</span>
+      {!singleActive && <span className="text-[16px] font-medium text-ra-text">{data.step}</span>}
       {data.attempts > 1 && <span>第 {data.attempt} 次</span>}
-      {data.agent && <span>· {data.agent}</span>}
+      {data.agent && <span>{!singleActive && "· "}{data.agent}</span>}
       {data.startedAt && data.state !== "queued" && <span>· {formatRelativeTime(data.startedAt)}</span>}
       <span className={cn("ml-auto inline-flex items-center gap-1", tone)}>
         {data.state === "running" && <LoaderCircle className="h-3 w-3" aria-hidden="true" />}
@@ -229,6 +230,7 @@ function FilesPart(props: DataMessagePartProps) {
 const ThreadContext = createContext<{
   goalId: string;
   showTrace?: boolean;
+  singleActive?: boolean;
   compactResult?: boolean;
   retry?: PlatformRetryOptions;
   recovery?: ReactNode;
@@ -282,6 +284,10 @@ function StopPart(props: DataMessagePartProps) {
 function AssistantMessage() {
   // Native anchoring preserves a reader's position, but would fight bottom follow.
   const atBottom = useThreadViewport((state) => state.isAtBottom);
+  const { singleActive, showTrace } = useContext(ThreadContext);
+  const headerOnly = useAuiState(({ message }) => message.parts.length === 1 && message.parts[0].type === "data"
+    && message.parts[0].name === "attempt" && (showTrace || (message.parts[0].data as AttemptHeader).state === "queued"));
+  if (singleActive && headerOnly) return null;
   return (
     <MessagePrimitive.Root style={{ overflowAnchor: atBottom ? "none" : "auto" }} className="mb-8" data-testid="thread-assistant-message">
       <MessagePrimitive.Parts
@@ -423,6 +429,15 @@ export function GoalThread({ goal, timeline, savedResult, hideStopCard, observat
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const [collapsed, setStageCollapsed] = useState<boolean>();
   const stageCollapsed = collapsed ?? (goal.status !== "RUNNING" && goal.status !== "BLOCKED");
+  // Only the first attempt of a single active step can have its entire
+  // identity in the pinned row. Earlier attempts still need their own labels.
+  const step = thread.steps[0];
+  const current = step?.attempts[0];
+  const singleActive = goal.status === "RUNNING" && goal.orchestration_mode === "single"
+    && !goal.assistant_recovery && goal.tasks.length === 1 && thread.steps.length === 1
+    && step.plan_task_id === goal.tasks[0].id && step.attempts.length === 1
+    && current.index === 1 && !current.retry_reason && !goal.task_links?.[0]?.attempts?.length
+    && (current.status === "QUEUED" || statusFor(current.status) === "running");
   const trackToggleRef = useRef<HTMLButtonElement>(null);
   const focusTrackToggle = useRef(false);
   const toggleTrack = (collapsed: boolean) => { focusTrackToggle.current = true; setStageCollapsed(collapsed); };
@@ -443,6 +458,7 @@ export function GoalThread({ goal, timeline, savedResult, hideStopCard, observat
   });
   return (
     <ThreadContext.Provider value={{ goalId: goal.id, showTrace: !stageCollapsed,
+      singleActive,
       compactResult: Boolean(savedResult && stageCollapsed && thread.steps.length === 1 && thread.steps[0].attempts.length === 1),
       retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
     <AssistantRuntimeProvider runtime={runtime}>
@@ -450,7 +466,7 @@ export function GoalThread({ goal, timeline, savedResult, hideStopCard, observat
         {/* Live plan is outside the auto-scrolling transcript: new text must
             never scroll the real execution state out of view. */}
         <div className={cn("mx-auto max-h-[min(45vh,520px)] w-full shrink-0 overflow-y-auto px-4 sm:px-6 custom-scrollbar",
-          stageCollapsed ? "max-w-[808px]" : "max-w-[980px]")}
+          stageCollapsed || singleActive ? "max-w-[808px]" : "max-w-[980px]")}
           data-testid="goal-execution-stage">
           <div className="mx-auto flex max-w-[760px] flex-wrap items-start gap-3 pt-3">
             {savedResult}
@@ -462,6 +478,7 @@ export function GoalThread({ goal, timeline, savedResult, hideStopCard, observat
           </div>
           <div id="goal-track-content" hidden={stageCollapsed}>
             {!stageCollapsed && <GoalExecutionTrack steps={thread.steps} plan={goal.tasks} roles={roles} hasTimeline={Boolean(timeline)}
+              compact={singleActive}
               onCollapse={()=>toggleTrack(true)} collapseRef={trackToggleRef}
               observationFresh={observationFresh} observedAt={observedAt} motionScope={goal.id} recoveringTaskId={goal.assistant_recovery?.task_id} />}
           </div>

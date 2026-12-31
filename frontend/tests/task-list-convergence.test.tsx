@@ -113,8 +113,10 @@ describe("TasksPage authoritative task-state convergence", () => {
     expect(taskQuery.refetch).not.toHaveBeenCalled();
   });
 
-  it("refreshes a visible quota wait slowly and stops when the host finishes it", () => {
-    taskQuery.data = [makeTask("QUOTA_WAIT")];
+  it.each([
+    ["QUOTA_WAIT", "READY_FOR_HUMAN"], ["QUEUED", "CANCELLED"],
+  ] as const)("refreshes visible %s slowly and stops on %s", (waiting, final) => {
+    taskQuery.data = [makeTask(waiting)];
     const view = renderWithProviders(<TasksPage />, { initialEntries: ["/tasks"] });
     expectSectionCount("section-needs-attention", 0);
     act(() => { vi.advanceTimersByTime(14_999); });
@@ -128,9 +130,9 @@ describe("TasksPage authoritative task-state convergence", () => {
     } finally {
       hidden.mockRestore();
     }
-    taskQuery.data = [makeTask("READY_FOR_HUMAN")];
+    taskQuery.data = [makeTask(final)];
     view.rerender(<TasksPage />);
-    expectSectionCount("section-needs-attention", 1);
+    expectSectionCount(final === "CANCELLED" ? "section-recent" : "section-needs-attention", 1);
     act(() => { vi.advanceTimersByTime(30_000); });
     expect(taskQuery.refetch).toHaveBeenCalledTimes(1);
   });
