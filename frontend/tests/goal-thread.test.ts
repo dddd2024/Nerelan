@@ -231,7 +231,7 @@ describe("goalThread", () => {
       attempts: [attempt(1, "t", "RUNNING", { events, events_total: events.length })] }]);
     const content = parts(goalThread(g, t).messages[1]);
     expect(content).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: "n", data: { text: "收到 Codex 活动记录" } }),
+      expect.objectContaining({ id: "n", data: { text: "收到 Codex 活动记录", traceOnly: true } }),
       expect.objectContaining({ id: "c", data: { text: 'PowerShell · "git status ...[TRUNCATED]', fold: "PowerShell 命令", taskId: "t" } }),
       expect.objectContaining({ id: "s", text: cmd.replace("...[TRUNCATED]", "…") }),
       expect.objectContaining({ id: "e", data: { text: expect.stringContaining("WindowsApps") } }),

@@ -37,10 +37,13 @@ function savedVersionFocus(item: SavedVersion, repo: string, role: "changes" | "
 
 function VersionLinks({ item, repo }: { item: SavedVersion; repo: string }) {
   return <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ra-text-secondary">
-    <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString("zh-CN", { hour12: false })}</time>
-    <code title={item.commit_sha} className="rounded bg-ra-tertiary px-1.5 py-0.5">{item.commit_sha.slice(0, 8)}</code>
-    <span>{item.file_count} 个文件</span>
-    <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "changes")}
+    <details key={item.commit_sha} className="min-w-0">
+      <summary className="cursor-pointer py-1 hover:text-ra-text">
+        <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString("zh-CN", { hour12: false })}</time>
+      </summary>
+      <span>{item.file_count} 个文件 · </span><code className="break-all">{item.commit_sha}</code>
+    </details>
+    <Link state={{ changesFor: item.task_id }} data-task-list-saved-version-focus={savedVersionFocus(item, repo, "changes")}
       className="underline-offset-4 hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看改动</Link>
     {item.goal_id && <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "request")}
       className="underline-offset-4 hover:underline" to={detail(item)}>原需求</Link>}
@@ -88,11 +91,10 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
             </> : <p className="text-sm text-ra-text-secondary">还没有通过检查并保存的版本。</p>}
           </section>
 
-          <section aria-label="未完成">
+          {data.unfinished.length > 0 && <section aria-label="未完成">
             <h2 className="flex items-center gap-2 text-sm font-medium text-ra-text">
               <PencilLine aria-hidden className="size-4 text-ra-accent" />未完成
             </h2>
-            {!data.unfinished.length && <p className="mt-3 text-sm text-ra-text-tertiary">没有未完成的草稿。</p>}
             <div className="divide-y divide-ra-border/70">
               {data.unfinished.map(item => {
                 const trials = trialRows(item.trials);
@@ -106,14 +108,14 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
                     <div className="text-xs text-ra-text-secondary">{label}{item.file_count ? ` · 已保留 ${item.file_count} 个文件的改动` : ""}</div>
                     <p className="mt-1 break-words text-sm font-medium text-ra-text">{title(item)}</p>
                   </div>
-                  {item.kind === "draft" && <Link className="text-xs text-ra-text-secondary hover:underline" to={`/tasks/${item.task_id}`}>查看改动</Link>}
+                  {item.kind === "draft" && <Link className="text-xs text-ra-text-secondary hover:underline" state={{ changesFor: item.task_id }} to={`/tasks/${item.task_id}`}>查看改动</Link>}
                   <Link className="rounded-lg border border-ra-border bg-ra-base px-3 py-2 text-sm hover:bg-ra-light" to={href}>
                     {item.kind === "draft" && !item.can_continue ? "查看原因" : action}
                   </Link>
                 </div>;
               })}
             </div>
-          </section>
+          </section>}
 
           {unverified.length > 0 && <section aria-label="未核验的保存记录">
             <h2 className="text-sm font-medium text-ra-text">没有检查结果的保存记录</h2>

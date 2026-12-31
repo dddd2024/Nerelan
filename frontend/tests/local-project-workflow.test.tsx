@@ -233,7 +233,7 @@ describe("Quick Start keeps a registered local project's identity", () => {
     expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
     const button = await screen.findByRole("button", { name: "选择本地项目" });
     await user.click(button);
-    await waitFor(() => expect(button).toHaveTextContent("app"));
+    await waitFor(() => expect(screen.getByLabelText("切换已有项目")).toHaveValue(LOCAL_REPO));
     await user.type(screen.getByLabelText("描述最终目标"), "修复本地项目里的登录重试");
     await user.click(screen.getByLabelText("创建并审阅目标"));
 
@@ -484,7 +484,9 @@ describe("Task detail local delivery", () => {
     renderWithProviders(<Harness />);
     const preview = await screen.findByRole("button", { name: "打开试用" });
     expect(screen.queryByText("取回改动前的版本")).toBeNull();
-    expect(screen.getByText(/本机已保存 · 01234567/)).toBeVisible();
+    expect(screen.getByText("小工具已保存在本机。")).toBeVisible();
+    await user.click(screen.getByText("诊断信息"));
+    expect(screen.getByTestId("task-diagnostics")).toHaveTextContent(DELIVERED.commit_sha);
     expect(screen.queryByTestId("task-settlement-card")).toBeNull();
     fetchMock.mockResolvedValueOnce(jsonResponse({ task_id: TASK_ID, opened: true, commit_sha: DELIVERED.commit_sha }));
     await user.click(preview);
@@ -684,7 +686,7 @@ describe("local project picker", () => {
     </>);
     await user.type(screen.getByLabelText("描述最终目标"), "保留用户输入的项目需求");
     const button = await screen.findByRole("button", { name: "选择本地项目" });
-    expect(button).toHaveTextContent("Nerelan");
+    expect(screen.getByLabelText("切换已有项目")).toHaveDisplayValue(/Nerelan/);
     await user.dblClick(button);
     expect(button).toBeDisabled();
     expect(screen.queryByText("请在系统窗口选择本地 Git 项目，或取消选择。")).not.toBeInTheDocument();
@@ -692,7 +694,7 @@ describe("local project picker", () => {
     const registered = { ...CHOSEN.project, validation_commands: [], validation_label: CHOSEN.validation_label };
     projects.projects = [...PROJECTS.projects, registered];
     finish(jsonResponse(CHOSEN));
-    await waitFor(() => expect(button).toHaveTextContent("chosen"));
+    await waitFor(() => expect(screen.getByLabelText("切换已有项目")).toHaveDisplayValue(/chosen/));
     expect(screen.getByLabelText("描述最终目标")).toHaveValue("保留用户输入的项目需求");
     const calls = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/choose-local"));
     expect(calls).toHaveLength(1);
@@ -727,7 +729,7 @@ describe("local project picker", () => {
     });
     view.rerender(composer(3));
     expect(screen.getByLabelText("描述最终目标")).toHaveValue("新的任务草稿");
-    expect(screen.getByRole("button", { name: "选择本地项目" })).toHaveTextContent("Nerelan");
+    expect(screen.getByLabelText("切换已有项目")).toHaveDisplayValue(/Nerelan/);
   });
 
   it("leaves the persisted draft unchanged on cancellation", async () => {

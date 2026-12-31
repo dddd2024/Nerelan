@@ -63,11 +63,6 @@ export function SettlementCard({
   className,
 }: SettlementCardProps) {
   const Icon = tone === "ok" ? CheckCircle2 : tone === "error" ? AlertCircle : Clock;
-  const toneBorder = tone === "ok"
-    ? "border-ra-border border-l-ra-status-running bg-ra-input"
-    : tone === "error"
-      ? "border-ra-border border-l-ra-status-error bg-ra-input"
-      : "border-ra-border border-l-ra-status-warning bg-ra-input";
   const toneIcon = tone === "ok"
     ? "text-ra-status-running"
     : tone === "error"
@@ -89,9 +84,9 @@ export function SettlementCard({
       aria-label="结算单"
       role={tone === "error" ? "alert" : undefined}
       data-testid={testId}
-      className={cn("rounded-lg border border-l-2 px-4 py-4 sm:px-5", toneBorder, className)}
+      className={cn("flex flex-wrap items-center gap-x-4 gap-y-1", className)}
     >
-      <div className="flex items-start gap-2.5">
+      <div className="flex min-w-0 flex-1 basis-52 items-start gap-2.5">
         <Icon className={cn("mt-0.5 h-5 w-5 shrink-0", toneIcon)} aria-hidden="true" />
         <div className="min-w-0 flex-1">
           <p className="text-[16px] font-semibold text-ra-text" data-testid={`${testId}-what`}>
@@ -105,7 +100,9 @@ export function SettlementCard({
         </div>
       </div>
 
-      <dl className="mt-3 grid grid-cols-1 gap-x-5 gap-y-2 border-t border-ra-border/60 pt-3 text-xs sm:grid-cols-2">
+      <details className="order-last basis-full text-xs">
+        <summary className="w-fit cursor-pointer py-1.5 text-ra-text-secondary hover:text-ra-text">检查结果和用量</summary>
+        <dl className="grid grid-cols-1 gap-x-5 gap-y-2 py-2 sm:grid-cols-2">
         <div className="flex flex-col gap-0.5">
           <dt className="text-ra-text-tertiary">验证结果</dt>
           <dd className="text-ra-text" data-testid={`${testId}-verification`}>{verification}</dd>
@@ -120,9 +117,10 @@ export function SettlementCard({
             {costParts.join(" · ")}
           </dd>
         </div>
-      </dl>
+        </dl>
+      </details>
 
-      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-ra-border/60 pt-3">
+      <div className="flex flex-wrap items-center gap-2">
         {acceptHref && (
           <Link
             to={acceptHref}

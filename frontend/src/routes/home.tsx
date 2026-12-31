@@ -1,6 +1,6 @@
 import { useGoalDisplayNames } from "@/lib/goal-display-names";
 import { GoalDisplayNameEditor } from "@/components/goal-display-name-editor";
-import { ArrowLeft, ExternalLink, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, ExternalLink, CheckCircle2 } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { StopLocalTask } from "@/components/stop-local-task";
@@ -27,6 +27,7 @@ import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
 import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalLink, goalState, goalTitle, issueRef, saveChecks, savedGoal } from "@/lib/goal-view";
 import { homeResetSignalLine } from "@/lib/home-reset-signal";
+import { diskHoldLine, taskDiskHoldLine } from "@/lib/disk-status";
 import { PlatformClientError } from "@/lib/platform-client";
 
 function relativeTime(value: string) {
@@ -108,7 +109,7 @@ export function HomePage() {
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
   const { data: catalog, canChooseLocal } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
-  const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
+  const recent = recentGoals(remaining, canChooseLocal ? undefined : RECENT_GOAL_LIMIT);
   // A saved goal can be older than the current page of recent projects.
   const localProject = catalog?.find(project => (project.mode === "local" || project.mode === "directory")
     && project.repository === detailGoal?.repository);
@@ -134,18 +135,22 @@ export function HomePage() {
       ? formatDurationMs(endedMs - startedMs)
       : undefined;
     if (saved) return (
-      <section aria-label="本次保存记录" className="my-3 flex flex-wrap items-center gap-3 rounded-xl border border-ra-border bg-ra-input px-4 py-3">
-        <div className="min-w-0 flex-1 basis-72">
-          <h2 className="flex flex-wrap items-center gap-2 text-base font-medium text-ra-text">
-            <CheckCircle2 aria-hidden className="size-5 text-ra-status-success" />
+      <section aria-label="本次保存记录" className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-2">
+        <details className="group min-w-0 flex-1 basis-56">
+          <summary className="flex min-h-9 w-fit cursor-pointer list-none items-center gap-2 rounded text-sm font-medium text-ra-text focus-visible:outline-2 [&::-webkit-details-marker]:hidden">
+            <CheckCircle2 aria-hidden className="size-4 text-ra-status-success" />
             已保存到本机
-            <code className="rounded bg-ra-light px-2 py-0.5 text-xs" title={saved.commit_sha}>{saved.commit_sha.slice(0, 8)}</code>
             <span className="text-xs font-normal text-ra-text-secondary">
-              {lastAttempt?.task_id === saved.taskId && durationLabel && <>{durationLabel} · </>}实扣未知
+              {saved.trials?.untested ? `${saved.trials.untested} 项未测` : "请试用确认"}
             </span>
-          </h2>
-          <p className="mt-1.5 text-sm leading-5 text-ra-text-secondary">{saveChecks(saved)}</p>
-        </div>
+            <ChevronDown aria-hidden className="size-4 text-ra-text-tertiary group-open:rotate-180" />
+          </summary>
+          <p className="text-sm leading-5 text-ra-text-secondary">{saveChecks(saved)}</p>
+          <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-ra-text-secondary">
+            <code className="rounded bg-ra-light px-2 py-0.5 text-xs" title={saved.commit_sha}>{saved.commit_sha.slice(0, 8)}</code>
+            {lastAttempt?.task_id === saved.taskId && durationLabel && <>{durationLabel} · </>}实扣未知
+          </p>
+        </details>
         {saved.trials && canChooseLocal && localProject?.offlineApp && localProject.mode === "local" &&
           <VersionActions key={saved.taskId + saved.commit_sha} view="goal" offline
             receipt={{ taskId: saved.taskId, repository: detailGoal.repository, commitSha: saved.commit_sha }} />}
@@ -194,16 +199,18 @@ export function HomePage() {
         model={model}
         durationLabel={durationLabel}
         tokens={null}
-        acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : undefined}
-        acceptLabel="接受结果"
         retryHref="/"
         retryLabel="换模型新开"
         backHref="/goals"
         backLabel="返回目标列表"
       />
     );
-  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data, saved, canChooseLocal, localProject]);
+  }, [detailGoal, detailState?.label, timelineQuery.data, saved, canChooseLocal, localProject]);
   const platform = statusQuery.data;
+  const disk = statusQuery.isSuccess && !statusQuery.isPaused ? platform?.coordinator.disk : null;
+  const queueHold = detailGoal?.status === "RUNNING" && !detailQuery.isError
+    ? taskDiskHoldLine(disk, detailGoal.task_links?.filter(link => link.status === "QUEUED").map(link => link.task_id) ?? [])
+    : "";
   const accountPool = useAccountPool().data;
   // The goal's own window: several continuous runs can be active at once.
   const activeWindow = platform?.autonomy.active_windows?.find((window) => window.id === detailGoal?.window_id)
@@ -226,7 +233,7 @@ export function HomePage() {
   const notices = (
     <>
       <ReadFeedback query={statusQuery} label="平台状态" />
-      {coordinatorError && (
+      {coordinatorError && detailGoal?.status === "RUNNING" && (
         <div
           role="alert"
           className="mb-4 flex items-start gap-3 rounded-lg border border-ra-status-error/30 bg-ra-status-error/10 px-3.5 py-2.5 text-sm text-ra-status-error"
@@ -250,6 +257,7 @@ export function HomePage() {
     <section data-testid="goal-composer-section">
       <GoalComposer
         assistantStatus={platform?.desktop_assistants}
+        launchHold={diskHoldLine(disk)}
         busy={startBusy}
         focusKey={newGoalRequest}
         onSaveDraft={saveForReview}
@@ -294,13 +302,12 @@ export function HomePage() {
         data-testid="platform-home"
         className="flex min-h-full flex-col bg-ra-workspace"
       >
-        {platform && <UnattendedStatus status={platform} quietWhenRunning />}
-        <div className={cn("mx-auto w-full px-4 py-10 sm:px-8",
-          canChooseLocal ? "max-w-[848px] sm:pt-[clamp(2.5rem,11vh,7rem)]" : "max-w-[808px] sm:pt-[clamp(4rem,20vh,12rem)]")}>
-          <h1 className="mb-5 text-[26px] font-medium leading-tight tracking-[-0.02em] text-ra-text sm:text-[30px]">新建目标</h1>
-          {coordinatorStatus}
-          {notices}
+        <div className={cn("mx-auto w-full max-w-[824px] px-4 py-10 sm:px-8",
+          canChooseLocal ? "sm:pt-[clamp(3rem,26vh,17rem)]" : "sm:pt-[clamp(4rem,20vh,12rem)]")}>
+          <h1 className={canChooseLocal ? "sr-only" : "mb-5 text-[26px] font-medium leading-tight tracking-[-0.02em] text-ra-text sm:text-[30px]"}>新建目标</h1>
           {composer}
+          {coordinatorStatus}
+          {(statusQuery.isError || statusQuery.isPending) && <ReadFeedback query={statusQuery} label="平台状态" />}
           {(!canChooseLocal || resetSignal !== "暂无重置信息") && <p
             data-testid="home-reset-signal"
             className="mt-3 px-1 text-[13px] text-ra-text-tertiary"
@@ -361,7 +368,8 @@ export function HomePage() {
       data-testid="platform-home"
       className="flex h-full min-h-0 flex-col bg-ra-workspace"
     >
-      {platform && <UnattendedStatus status={platform} quietWhenRunning />}
+      {platform && detailGoal?.status === "RUNNING" && detailGoal.window_id === platform.autonomy.active_window?.id &&
+        <UnattendedStatus status={platform} quietWhenRunning />}
       <header
         data-testid="active-goal-header"
         className="flex min-h-16 shrink-0 items-center gap-3 border-b border-ra-border px-4 py-3 sm:px-6"
@@ -393,7 +401,7 @@ export function HomePage() {
           ) : null}
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 gap-y-1 text-xs">
-          {detailState ? (
+          {detailState && !saved ? (
             <span
               data-testid="goal-state-label"
               className={cn("inline-flex items-center gap-1.5 font-medium", GOAL_TONE_TEXT[detailState.tone])}
@@ -403,8 +411,9 @@ export function HomePage() {
             </span>
           ) : null}
           {singleResult && (
-            <Link to={`/tasks/${encodeURIComponent(singleResult)}`} data-testid="open-task-result"
-              className="inline-flex min-h-9 items-center rounded-lg bg-ra-accent px-3 text-sm text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2">
+            <Link to={`/tasks/${encodeURIComponent(singleResult)}`} state={saved ? { changesFor: singleResult } : undefined} data-testid="open-task-result"
+              className={cn("inline-flex min-h-9 items-center rounded-lg px-3 text-sm focus-visible:outline-2",
+                saved ? "text-ra-text-secondary hover:bg-ra-tertiary" : "bg-ra-accent text-ra-base hover:bg-ra-accent-hover")}>
               {saved ? "版本详情" : "查看成果"}
             </Link>
           )}
@@ -426,15 +435,18 @@ export function HomePage() {
         // The active goal is a read-only conversation with an evidence side panel.
         <section data-testid="current-execution-section" aria-label="当前执行" className="flex min-h-0 flex-1 flex-col">
           <div data-testid="active-goal-stream" className="flex min-h-0 flex-1 flex-col">
-            <div className="mx-auto w-full max-w-[760px] px-4 sm:px-6 empty:hidden">
+            <div className="custom-scrollbar mx-auto max-h-[40vh] w-full max-w-[808px] shrink-0 overflow-y-auto px-4 sm:px-6 empty:hidden">
               {notices}
+              {queueHold && <p role="status" data-testid="disk-status" className="py-2 text-sm text-ra-status-warning">{queueHold}</p>}
               {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
-              {settlementCard}
+              {!saved && settlementCard}
             </div>
             <GoalThread
+              key={detailGoal.id}
               goal={detailGoal}
+              savedResult={saved ? settlementCard : null}
               timeline={timelineQuery.data}
               observationFresh={timelineQuery.isSuccess && !timelineQuery.isError && !timelineQuery.isPaused && !detailQuery.isError}
               observedAt={timelineQuery.dataUpdatedAt}

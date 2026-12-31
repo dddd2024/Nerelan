@@ -631,9 +631,13 @@ describe("checked local saves", () => {
     const user = userEvent.setup();
     render(<HomePage />, { factory: () => client });
     const panel = within(await screen.findByRole("region", { name: "本次保存记录" }));
+    expect(panel.getByText("1 项未测")).toBeVisible();
+    expect(panel.getByText("aaaaaaaa")).not.toBeVisible();
+    await user.click(panel.getByText("已保存到本机"));
     expect(panel.getByText("aaaaaaaa")).toBeVisible();
     expect(panel.getByText(/自动试用通过 3 项 · 1 项未测/)).toBeVisible();
     expect(screen.queryByText("接受结果")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "展开执行轨迹" }));
     expect(screen.getByTestId("goal-execution-track")).not.toHaveTextContent("待审查");
     expect(preview).not.toHaveBeenCalled();
     await user.dblClick(panel.getByRole("button", { name: "打开这版试用" }));

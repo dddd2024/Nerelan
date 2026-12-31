@@ -23,7 +23,11 @@ it("shows the running revision separately from the latest accepted one after rol
   expect(screen.getByText(/Windows 开始菜单/)).toBeVisible();
   expect(screen.getByText(next)).toBeVisible();
   view.rerender(<DailyVersion {...props} host={{ running: current, latest: current }} />);
-  expect(screen.getByLabelText("日常版 · 已是最新")).toBeInTheDocument();
+  await user.click(label);
+  const normal = screen.getByLabelText("日常版 · 已是最新");
+  expect(normal).toBeVisible();
+  expect(normal).not.toHaveTextContent("aaaaaaaa");
+  expect(normal.closest("details")).not.toHaveAttribute("open");
   view.rerender(<DailyVersion {...props} host={{ running: current, latest: current }} unavailable />);
   expect(screen.getByTestId("daily-version")).not.toHaveAttribute("data-daily-ready");
   expect(screen.getByLabelText("日常版 · 连接中断")).not.toHaveTextContent("已是最新");

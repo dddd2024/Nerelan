@@ -29,17 +29,17 @@ export function DailyVersion({ client = dailyClient, host, unavailable, collapse
         <span className={cn("flex items-center gap-2 text-sm font-medium text-ra-text", collapsed && "justify-center")}>
           <Layers className="size-4 shrink-0 text-ra-accent" aria-hidden />
           {!collapsed && <>日常版
-            <span className={cn("ml-auto text-xs", current ? "text-ra-status-success" : "text-ra-status-warning")}>{label}</span>
-            <ChevronUp className="size-3.5 text-ra-text-secondary group-open:rotate-180" aria-hidden />
+            {!current && <span className="text-xs text-ra-status-warning">{label}</span>}
+            <ChevronUp className="ml-auto size-3.5 text-ra-text-secondary group-open:rotate-180" aria-hidden />
           </>}
         </span>
-        {!collapsed && <span className="mt-1.5 grid gap-1 text-xs text-ra-text-secondary">
-          <span className="flex justify-between">当前运行<code>{matched ? running.slice(0, 8) : "待核对"}</code></span>
-          <span className="flex justify-between">最新已验收<code>{latest?.slice(0, 8) ?? "待核对"}</code></span>
+        {!collapsed && !current && <span className="block text-xs text-ra-text-secondary">
+          当前运行{matched ? running.slice(0, 8) : "待核对"}
+          {latest && <> · 最新已验收{latest.slice(0, 8)}</>}
         </span>}
       </summary>
       <div className="absolute bottom-full left-0 z-30 mb-2 w-80 rounded-xl border border-ra-border bg-ra-input p-4 text-[13px] leading-5 text-ra-text shadow-[var(--ra-shadow-2)]">
-        <strong>日常版 · 独立任务数据</strong>
+        <strong>日常版 · 独立任务数据 · {label}</strong>
         <dl className="my-3 grid gap-2">
           {([["当前客户端", frontend], ["运行中的后台", running], ["最新已验收", latest]] as const).map(([name, sha]) =>
             <div key={name}><dt className="text-ra-text-secondary">{name}</dt>

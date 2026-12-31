@@ -7,7 +7,7 @@ import { projectName } from "@/components/project-links";
 import { ProjectVersions } from "@/components/project-versions";
 import { useTasks } from "@/hooks/use-tasks";
 import { usePlatformStatus } from "@/hooks/use-platform";
-import { diskHoldLine } from "@/lib/disk-status";
+import { taskDiskHoldLine } from "@/lib/disk-status";
 import { QUOTA_WAIT_REFRESH_MS } from "@/lib/task-client";
 import { TaskInbox } from "@/components/task-inbox";
 import { PageHeader, PageSurface } from "@/components/page-header";
@@ -67,7 +67,8 @@ export function TasksPage() {
       isError={isError}
       error={error}
       onRetry={() => void refetch()}
-      queueHold={diskHoldLine(platform.data?.coordinator?.disk)}
+      queueHold={taskDiskHoldLine(platform.isSuccess && !platform.isPaused ? platform.data.coordinator?.disk : null,
+        filtered?.filter(t => !t.savedCommit && t.state === "WAITING_FOR_OWNER" && !t.blocker).map(t => t.id) ?? [])}
     />
   );
   if (local) return (

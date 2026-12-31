@@ -3,7 +3,7 @@ import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TasksPage } from "@/routes/tasks";
 import * as projectClient from "@/lib/project-client";
-import { ProjectLinks } from "@/components/project-links";
+import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { renderWithProviders } from "./test-utils";
 
 const tool = {
@@ -32,6 +32,12 @@ function host(read: () => Response | Promise<Response>, saved = current) {
   }));
   return calls;
 }
+
+it("keeps a registered tool outside the first 100 goals without exposing an unnamed seed", () => {
+  const goals = Array.from({ length: 100 }, (_, i) => ({ repository: "other/" + i } as import("@/lib/platform-client").PlatformGoal));
+  const seed = { ...tool, repository: "local/seed", appTitle: "" };
+  expect(splitProjects(goals, [tool, seed]).projects).toEqual([tool]);
+});
 
 it("opens the latest checked offline delivery on demand without dispatching or preloading", async () => {
   const user = userEvent.setup();

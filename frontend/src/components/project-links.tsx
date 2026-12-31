@@ -45,8 +45,7 @@ export function ProjectLinks({ projects, compact = false, desktop = false }: {
   return (
     <section aria-label="本机项目" className={compact ? "mb-4" : "mt-7"}>
       <h2 className={cn("px-2.5 py-1.5 font-medium text-ra-text-tertiary", compact ? "text-[11px]" : "text-xs")}>本机项目</h2>
-      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : desktop && projects.some(item => item.offlineApp)
-        ? "max-h-72 space-y-2 p-0.5" : "max-h-72 divide-y divide-ra-border/60")}>
+      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : "max-h-72 divide-y divide-ra-border/60")}>
         {projects.map(project => {
           const name = projectName(project);
           const duplicate = projects.some(other => other !== project && projectName(other) === name);

@@ -41,7 +41,7 @@ const draft = (submit = vi.fn(), assistants = status) =>
     renderSubmissionError={error => <div role="alert">{error.message}</div>} />;
 const objective = () => screen.getByLabelText("描述最终目标");
 const start = () => screen.getByRole("button", { name: /^开始，/ });
-const createTool = () => screen.findByRole("button", { name: "新建离线工具" });
+const target = () => screen.findByRole("combobox", { name: "切换已有项目" });
 
 it("keeps the request and exact folder when changing modes, including equal folder names", async () => {
   host();
@@ -53,11 +53,11 @@ it("keeps the request and exact folder when changing modes, including equal fold
   expect(screen.queryByRole("option", { name: /nerelan-app/ })).toBeNull();
   await user.selectOptions(list, other.repository);
   await user.type(objective(), "保留我的输入");
-  await user.click(await createTool());
+  await user.selectOptions(await target(), "");
   expect(screen.queryByRole("button", { name: "选择本地项目" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "修改已有项目" }));
+  await user.selectOptions(await target(), other.repository);
   expect(objective()).toHaveValue("保留我的输入");
-  expect(screen.getByRole("button", { name: "选择本地项目" })).toHaveTextContent(other.repo_dir);
+  expect(list).toHaveDisplayValue(other.repo_dir);
   expect(posts).toEqual([]);
   await user.click(start());
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: other.repository }));
@@ -70,11 +70,11 @@ it("does not create anything until Start, then uses one host-owned offline proje
   const user = userEvent.setup();
   const submit = vi.fn();
   const first = renderWithProviders(draft(submit));
-  await user.click(await createTool());
+  await user.selectOptions(await target(), "");
   await user.type(objective(), "检查同名文件");
   first.unmount();
   renderWithProviders(draft(submit));
-  expect(await createTool()).toHaveAttribute("aria-pressed", "true");
+  expect(await target()).toHaveValue("");
   expect(posts).toEqual([]);
   await user.dblClick(start());
   expect(start()).toBeDisabled();
@@ -93,7 +93,7 @@ it("never falls back to the previous folder or a team on a failed or invalid cre
   const user = userEvent.setup();
   const submit = vi.fn();
   renderWithProviders(draft(submit));
-  await user.click(await createTool());
+  await user.selectOptions(await target(), "");
   await user.type(objective(), "新建页");
   await user.click(start());
   await screen.findByRole("alert");
@@ -115,7 +115,7 @@ it("a pending project receipt cannot start work after leaving the composer", asy
   const user = userEvent.setup();
   const submit = vi.fn();
   const first = renderWithProviders(draft(submit));
-  await user.click(await createTool());
+  await user.selectOptions(await target(), "");
   await user.type(objective(), "保留我");
   await user.click(start());
   await waitFor(() => expect(posts).toHaveLength(1));
@@ -149,11 +149,11 @@ it("does not dispatch a restored offline draft while the desktop assistant is un
   const user = userEvent.setup();
   const submit = vi.fn();
   const first = renderWithProviders(draft(submit));
-  await user.click(await createTool());
+  await user.selectOptions(await target(), "");
   await user.type(objective(), "保留这份草稿");
   first.unmount();
   renderWithProviders(draft(submit, { codex: "managed_login_unavailable" }));
-  expect(await createTool()).toHaveAttribute("aria-pressed", "true");
+  expect(await target()).toHaveValue("");
   expect(start()).toBeDisabled();
   await user.type(objective(), "{Enter}");
   expect(posts).toEqual([]);
@@ -176,8 +176,8 @@ it.each(["remount", "switch modes", "cancel retry", "leave pending"])(
     await user.click(screen.getByRole("button", { name: "选择本地项目" }));
     if (transition !== "leave pending") await screen.findByRole("alert");
     if (transition === "switch modes") {
-      await user.click(await createTool());
-      await user.click(screen.getByRole("button", { name: "修改已有项目" }));
+      await user.selectOptions(await target(), "");
+      await user.selectOptions(await target(), folder.repository);
     } else if (transition === "cancel retry") {
       await user.click(screen.getByRole("button", { name: "选择本地项目" }));
       await waitFor(() => expect(choose).toHaveBeenCalledTimes(2));
@@ -217,7 +217,7 @@ it("allows a normal cancellation and clears a failed choice after a confirmed re
   await user.click(openFolder);
   await screen.findByRole("alert");
   await user.click(openFolder);
-  await waitFor(() => expect(openFolder).toHaveTextContent(other.repo_dir));
+  await waitFor(() => expect(screen.getByLabelText("切换已有项目")).toHaveDisplayValue(other.repo_dir));
   first.unmount();
   renderWithProviders(draft(submit));
   await screen.findByLabelText("切换已有项目");
@@ -250,4 +250,31 @@ it("keeps Ctrl+S distinct from Enter, including a pending save and a lost receip
   await user.type(objective(), "新请求{Enter}");
   expect(launch).toHaveBeenCalledOnce();
   expect(launch.mock.calls[0][0].operationId).not.toBe(save.mock.calls[0][0].operationId);
+});
+
+it("shows a disk hold only while starting, never while editing or saving a draft", async () => {
+  host();
+  const user = userEvent.setup();
+  const startGoal = vi.fn();
+  const hold = "磁盘空间不足，暂停启动新任务";
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const save = vi.fn(async () => { await pending; return { id: "draft", review: true }; });
+  const composer = (busy: boolean) => <GoalComposer busy={busy} assistantStatus={status}
+    onSubmit={startGoal} onSaveDraft={save} launchHold={hold} />;
+  const view = renderWithProviders(composer(false));
+  await user.type(objective(), "保存需求");
+  expect(screen.queryByText(hold)).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "存草稿" }));
+  expect(save).toHaveBeenCalledOnce();
+  view.rerender(composer(true));
+  expect(screen.queryByText(hold)).toBeNull();
+  expect(startGoal).not.toHaveBeenCalled();
+  await act(async () => finish());
+  view.rerender(composer(false));
+  await user.type(objective(), "启动需求");
+  await user.click(start());
+  expect(startGoal).toHaveBeenCalledOnce();
+  view.rerender(composer(true));
+  expect(screen.getByText(hold)).toBeVisible();
 });

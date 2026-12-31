@@ -103,6 +103,7 @@ class TestAlertRules:
             row("old", dispatchable=False, health="STALE"), row("current", dispatchable=False, health=health)]}
         alert = next(a for a in evaluate_alerts(pool, {}, config(), now=NOW) if a.code == "pool_no_usable_account")
         assert "当前余量未知" not in alert.detail and alert.severity == "critical"
+        assert "等待额度恢复" not in alert.detail
 
     def test_low_capacity_follows_the_configured_threshold(self):
         pool = {"source": "magpie", "accounts": [row("a"), row("b", dispatchable=False)]}
