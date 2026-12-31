@@ -6,6 +6,7 @@ const taskRows = Array.from({ length: 81 }, (_, index) => ({
   id: `history-task-${index}`,
   title: `History task ${index}`,
   repository: index < 80 ? "fixture/primary" : "fixture/outside",
+  status: index < 30 ? "QUEUED" : undefined,
   state: index < 30 ? "WAITING_FOR_OWNER" : "FAILED_TERMINAL",
   updatedAt: "2026-08-23T12:00:00.000Z",
 }));
