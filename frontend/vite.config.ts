@@ -27,6 +27,10 @@ export default defineConfig(({ mode }) => {
       port: 4173,
       host: "127.0.0.1",
       strictPort: false,
+      // Transform the desktop entry while its trusted host is starting.
+      warmup: mode === "development" && process.env.VITE_NERELAN_DAILY_SHA
+        ? { clientFiles: ["./src/entry.client.tsx", "./src/routes/home.tsx", "./src/index.css"] }
+        : undefined,
     },
     build: {
       outDir: "dist",
