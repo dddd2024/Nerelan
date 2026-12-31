@@ -1661,6 +1661,17 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["activity"] = []
             frontend_task["evidence"] = []
             evidence = []
+            # Keep the polled list free of manifests, file paths and trial inputs.
+            if (task.status == "READY_FOR_REVIEW" and publication is None
+                    and any(e.get("category") == "LocalDelivery" for e in task.evidence_refs)):
+                from .local_versions import recorded_goal_save
+                goal, _ = self._task_owner(task.id)
+                if (goal and goal.status == "COMPLETED" and goal.repository == task.repository
+                        and goal.orchestration_mode == "single" and goal.executor_kind == task.executor_kind
+                        and len(goal.tasks) == 1):
+                    saved = recorded_goal_save(task, goal.id)
+                    if saved:
+                        frontend_task["savedCommit"] = saved["commit_sha"]
         linked = {}
         malformed_draft = False
         if detail_get:

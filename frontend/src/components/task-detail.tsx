@@ -448,10 +448,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="group relative flex-shrink-0">
+          <div className="group relative flex-shrink-0" hidden={Boolean(savedVersion)}>
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
-              aria-label={savedVersion ? "已保存到本机" : state.label}
+              aria-label={state.label}
               title={stop ?? runtimeTitle(displayTask.state)}
             />
           </div>
@@ -480,10 +480,15 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge className={cn(savedVersion ? "border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success"
-            : awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
-            <span title={savedVersion ?? stop ?? runtimeTitle(displayTask.state)}>{savedVersion ? "本机已保存 · " + savedVersion.slice(0, 8) : state.label}</span>
+          {savedVersion ? (
+            <Badge className="border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success" dot={stateDotColor}>
+              <span title={savedVersion}>本机已保存 · {savedVersion.slice(0, 8)}</span>
+            </Badge>
+          ) :
+          <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
+            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
           </Badge>
+          }
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
           </Badge>

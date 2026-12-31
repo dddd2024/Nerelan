@@ -110,3 +110,49 @@ def test_recorded_save_only_reports_this_goals_checked_receipt():
     assert recorded_goal_save(task, "g") == {"commit_sha": sha}
     task.evidence_refs.append(row)
     assert recorded_goal_save(task, "g") is None
+
+def test_goal_and_task_list_use_same_save_without_leaking_receipt_paths():
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.task_service import _handler_factory
+
+    store = TaskStore(":memory:")
+    try:
+        control = PlatformControlStore(store)
+        service = GoalService(store=store, control_store=control)
+        draft = service.create(dict(objective="Compare names", repository="local/demo", executor_kind="codex",
+                                    binding_ref="native", orchestration_mode="single", idempotency_key="summary"))
+        goal = service.plan(draft.id, expected_revision=1).goal
+        task = store.create_task(title="Compare", repository=goal.repository, executor_kind="codex", binding_ref="native")
+        control.link_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
+                               task_id=task.id, dependencies=(), seq=0)
+        store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (goal.id,))
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        host = _handler_factory(store, ExecutorRouter(), allowed_origin="http://127.0.0.1:4173",
+                                control_store=control, goal_service=service)
+        handler = host.__new__(host)
+        sha = "a" * 40
+        doc = dict(goal_id=goal.id, task_id=task.id, repository=task.repository, branch="nerelan/save",
+                   commit_sha=sha, base_sha="b" * 40, validations=[dict(returncode=0)], manifest_path="private-path")
+        for correct in (False, True):
+            row = dict(doc, goal_id=goal.id if correct else "unrelated")
+            if not correct:
+                store._conn.execute(
+                    "INSERT INTO task_evidence (id,task_id,category,label,value,status,detail,raw_json_digest) "
+                    "VALUES ('history',?,'LocalDelivery','nerelan/save',?,'DELIVERED',?,'')",
+                    (task.id, sha, json.dumps(row)))
+            else:
+                store._conn.execute("UPDATE task_evidence SET detail=? WHERE task_id=? AND category='LocalDelivery'",
+                                    (json.dumps(row), task.id))
+            before = store._conn.total_changes
+            snapshot = service.timeline_snapshot(goal.id)
+            public = handler._task_response(store.get_task(task.id), list_view=True)
+            assert public["status"] == "READY_FOR_REVIEW" and not public["evidence"]
+            assert public["frontend_task"].get("savedCommit") == (sha if correct else None)
+            assert snapshot["task_links"][0].get("local_save") == ({"commit_sha": sha} if correct else None)
+            assert "private-path" not in json.dumps([public, snapshot])
+            assert snapshot["remote_acceptance"] == "NOT_OBSERVED"
+            assert store._conn.total_changes == before
+    finally:
+        store._conn.close()

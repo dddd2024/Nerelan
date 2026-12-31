@@ -84,15 +84,21 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
       t.state !== "RUNNING",
   );
 
+  // A local Save is a user action after execution. Keep the original
+  // chronological order and the host's raw review state in the record.
+  const pending = needsAttention.filter(t => !t.savedCommit);
+  const recentSet = new Set(recent);
+  const history = tasks.filter(t => t.savedCommit || recentSet.has(t));
+
   return (
     <div data-testid="task-inbox" className="space-y-6">
       <Section
         title="需要你处理"
         testId="section-needs-attention"
         icon={<Flag className="h-4 w-4 text-ra-text-tertiary" />}
-        count={needsAttention.length}
+        count={pending.length}
       >
-        <Cards tasks={needsAttention} />
+        <Cards tasks={pending} />
       </Section>
       <Section
         title="运行中"
@@ -127,9 +133,9 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
         title="最近任务"
         testId="section-recent"
         icon={<Clock className="h-4 w-4 text-ra-text-tertiary" />}
-        count={recent.length}
+        count={history.length}
       >
-        <Cards tasks={recent} />
+        <Cards tasks={history} />
       </Section>
     </div>
   );

@@ -143,6 +143,8 @@ export interface Task {
   workflowStatus: WorkflowStatus;
   executor?: string;
   repository?: string;
+  /** A checked local save in the task list. It does not change execution status. */
+  savedCommit?: string;
   /** Backend Task status (e.g. READY_FOR_REVIEW), distinct from the display state. */
   backendStatus?: string;
   goalId?: string;

@@ -357,6 +357,10 @@ function _normalizeTask(raw: Record<string, unknown>) {
       "",
     repository: String(raw.repository ?? ""),
     goal_id: raw.goal_id,
+    savedCommit: raw.status === "READY_FOR_REVIEW" && state === "READY_FOR_HUMAN" && !raw.publication
+      && functionalValidation?.status !== "FAILED" && typeof source.savedCommit === "string"
+      && /^[a-f0-9]{40}$/.test(source.savedCommit) && !/^0+$/.test(source.savedCommit)
+      ? source.savedCommit : undefined,
     window_id: raw.window_id,
     has_local_draft: raw.has_local_draft === true,
     desktop_stop: raw.desktop_stop,
