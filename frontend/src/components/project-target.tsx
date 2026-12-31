@@ -54,7 +54,7 @@ export function ProjectTarget({
       {offline ? (
         <p className="flex min-h-10 items-center gap-2 px-1 text-[13px] leading-5 text-ra-text-secondary">
           <Laptop aria-hidden className="size-4 shrink-0 text-ra-accent" />
-          开始时会创建独立项目。写下具体的输入和预期结果，保存前会在断网窗口试用。
+          存草稿或开始时会创建独立项目。做好后可在断网窗口试用。
         </p>
       ) : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">

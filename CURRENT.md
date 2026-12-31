@@ -8,7 +8,7 @@
 
 - [日常入口](README.md#windows-日常版)按验收版本启动，前后台并行加载，切换前备份。
 
-- [桌面](https://github.com/dddd2024/Nerelan/pull/2246)支持切换文件夹或新建离线工具，开始即用额度。
+- [桌面](https://github.com/dddd2024/Nerelan/pull/2246)可切换文件夹或新建工具。[存草稿](README.md)可重开，开始会用额度。
 - 已支持[单次执行](https://github.com/dddd2024/Nerelan/pull/2130)、[中断留稿](https://github.com/dddd2024/Nerelan/pull/2135)、[离线试用](https://github.com/dddd2024/Nerelan/pull/2138)和[原生续做](https://github.com/dddd2024/Nerelan/pull/2143)。单看 `COMPLETED` 不足以验收。
 - [交付、退出及重开](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)和[隔离副本升级回滚](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8094471465)已验证。生产保留，待用户试用。
 - [12 月 26 日文稿配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096971597)双方最终各 0/2，Windows 保存问题已由 [#2210](https://github.com/dddd2024/Nerelan/pull/2210) 修复。保留失败，不重发旧任务。

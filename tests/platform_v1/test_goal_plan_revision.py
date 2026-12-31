@@ -37,6 +37,32 @@ def services():
     store._conn.close()
 
 
+@pytest.mark.parametrize("title", ["", "发布前的清单"])
+@pytest.mark.parametrize("planned", [False, True])
+def test_new_desktop_draft_edits_do_not_retain_superseded_instructions(services, title, planned):
+    store, control, service, _ = services
+    original = "保留大小写。 " + "按原顺序比较。" * 14
+    edited = "忽略大小写。\n空行跳过。"
+    goal = service.create({
+        "repository": "local/nerelan-app-one", "objective": original, "title": title,
+        "idempotency_key": "ui-goal-1dcab704-e601-41a0-bb9a-ab852ff96f43",
+        "executor_kind": "codex", "orchestration_mode": "single", "binding_ref": "native",
+    })
+    assert not control.local_goal_source(goal.id)
+    if planned:
+        goal = service.plan(goal.id, expected_revision=goal.revision).goal
+    updated = service.amend(goal.id, expected_revision=goal.revision, objective=edited,
+                            repository=goal.repository, executor_kind="codex", binding_ref="native",
+                            orchestration_mode="single")
+    assert updated.status == "DRAFT" and updated.revision == goal.revision + 1
+    assert updated.title == (title or service._title_from_objective(edited))
+    reviewed = service.plan(goal.id, expected_revision=updated.revision).goal
+    execution = service._execution_title(reviewed, service._normalize_task(reviewed.tasks[0], seq=0))
+    assert "保留大小写" not in reviewed.plan_markdown + reviewed.spec_markdown + execution
+    assert "忽略大小写" in execution
+    assert not store._conn.execute("SELECT 1 FROM tasks").fetchone()
+
+
 def plan_payload(marker="A"):
     return {
         "spec_markdown": "Specification",

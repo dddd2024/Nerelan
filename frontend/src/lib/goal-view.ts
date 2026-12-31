@@ -122,6 +122,15 @@ export function saveChecks(save: RecordedLocalSave) {
   return "自动试用通过 " + rows.passed + " 项" + (rows.untested ? " · " + rows.untested + " 项未测" : "") + " · 请亲自确认体验";
 }
 
+export function needsReview(goal: Pick<PlatformGoal, "status">) {
+  return Object.hasOwn(BEFORE_RUN, goal.status);
+}
+
+/** Drafts and plans resume in their editor. Running work opens its timeline. */
+export function goalLink(goal: Pick<PlatformGoal, "status" | "id">) {
+  return (needsReview(goal) ? "/approvals?goal=" : "/?goal=") + encodeURIComponent(goal.id);
+}
+
 /** The one state every view shows for a goal. */
 export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): GoalState {
   const before = BEFORE_RUN[goal.status];

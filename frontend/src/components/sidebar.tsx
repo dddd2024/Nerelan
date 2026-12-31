@@ -22,7 +22,7 @@ import { NerelanMark, NerelanWordmark } from "@/components/brand-logo";
 import { cn } from "@/lib/cn";
 import { diskHoldLine } from "@/lib/disk-status";
 import { isCredentialError } from "@/lib/http-errors";
-import { GOAL_TONE_DOT, goalState, goalTitle } from "@/lib/goal-view";
+import { GOAL_TONE_DOT, goalLink, goalState, goalTitle } from "@/lib/goal-view";
 import { isPrimaryShortcut, shortcutLabel } from "@/lib/shortcuts";
 import { AgentCanvasSidebarFrame } from "@/vendor/agent-canvas-v1.6.1/agent-canvas-sidebar-frame";
 import { SidebarCollapsedIconSlot } from "@/vendor/agent-canvas-v1.6.1/sidebar-collapsed-icon-slot";
@@ -356,11 +356,13 @@ export function Sidebar({
         <div className="flex flex-col gap-0.5">
           {recent.length > 0 ? (
             recent.map((goal) => {
-              const selected = location.pathname === "/" && new URLSearchParams(location.search).get("goal") === goal.id;
+              const href = goalLink(goal);
+              const selected = location.pathname === href.split("?")[0]
+                && new URLSearchParams(location.search).get("goal") === goal.id;
               return (
                 <div key={goal.id} className="relative min-w-0">
                 <Link
-                  to={`/?goal=${encodeURIComponent(goal.id)}`}
+                  to={href}
                   data-testid={`sidebar-recent-goal-${goal.id}`}
                   data-selected={String(selected)}
                   className={cn(

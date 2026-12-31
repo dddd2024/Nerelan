@@ -1,6 +1,7 @@
 import {
   ArrowUp,
   ChevronDown,
+  FilePenLine,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
@@ -29,6 +30,7 @@ interface GoalComposerProps {
   focusKey?: unknown;
   busy: boolean;
   onSubmit: (input: StartGoalInput) => Promise<SavedGoal | void>;
+  onSaveDraft?: (input: StartGoalInput) => Promise<SavedGoal>;
   onSaved?: (goal: SavedGoal) => void;
   renderSubmissionError?: (error: Error) => ReactNode;
 }
@@ -50,7 +52,10 @@ const DRAFT_STORAGE_KEY = "nerelan.goal-composer.draft.v1";
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9._:-]{8,160}$/;
 
 // A same-tab remount can observe the save for the exact draft it restored.
-const savingDrafts = new Map<string, ReturnType<GoalComposerProps["onSubmit"]>>();
+const savingDrafts = new Map<string, {
+  promise: ReturnType<GoalComposerProps["onSubmit"]>;
+  draftOnly: boolean;
+}>();
 
 function createOperationId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -241,6 +246,7 @@ function ComposerSelect({
 export function GoalComposer({
   busy,
   onSubmit,
+  onSaveDraft,
   onSaved,
   renderSubmissionError,
   compact = false,
@@ -250,8 +256,8 @@ export function GoalComposer({
 }: GoalComposerProps) {
   const [draft, setDraft] = useState<GoalComposerDraft>(readDraft);
   const [restoredSave, setRestoredSave] = useState(() => {
-    const promise = savingDrafts.get(draft.operationId);
-    return promise ? { operationId: draft.operationId, promise } : null;
+    const pending = savingDrafts.get(draft.operationId);
+    return pending ? { operationId: draft.operationId, ...pending } : null;
   });
   const [bindingTouched, setBindingTouched] = useState(false);
   const [choiceStorageError, setChoiceStorageError] = useState(false);
@@ -443,6 +449,7 @@ export function GoalComposer({
   const selectedExecutorUnavailable = showAssistants && !draft.teamMode && draft.executorKind !== "deterministic_fixture"
     && !usableExecutors.some((item) => item.id === draft.executorKind);
   const saving = busy || restoredSave?.operationId === draft.operationId;
+  const storing = savingDrafts.get(draft.operationId)?.draftOnly === true;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
     repositoryReady && !projectUnavailable && !folderError &&
@@ -459,7 +466,9 @@ export function GoalComposer({
    * The missing-binding case is deliberately not repeated here: the options
    * row already states it next to the binding field itself.
    */
-  const blockedReason = saving
+  const blockedReason = storing
+    ? "正在保存草稿，请先别关窗。不会启动任务。"
+    : saving
     ? "正在创建目标…"
     : choiceStorageError ? "无法保存或确认本次执行器选择，请检查浏览器存储后重新选择。"
     : unconfirmedChoice
@@ -576,7 +585,9 @@ export function GoalComposer({
     });
   }
 
-  async function submitTool(input: StartGoalInput) {
+  const saveDraft = showAssistants && !draft.teamMode && !planOnly ? onSaveDraft : undefined;
+
+  async function submitTool(input: StartGoalInput, send: GoalComposerProps["onSubmit"]) {
     // The host reuses this operation's empty seed after a lost response. Never
     // dispatch to the previous project or launch after leaving this draft.
     const project = await picker.mutateAsync(input.operationId);
@@ -586,44 +597,50 @@ export function GoalComposer({
     if (!textareaRef.current || draftRef.current.operationId !== input.operationId) {
       throw new Error("需求已切换，尚未启动。请确认当前内容后再开始。");
     }
-    return onSubmit({ ...input, repository: project.repository });
+    return send({ ...input, repository: project.repository });
+  }
+
+  // Both actions own the same draft and picker operation. A save can never
+  // fall through to the direct start handler, even after a delayed response.
+  async function submit(send: GoalComposerProps["onSubmit"]) {
+    if (!ready || pickingRef.current || draftRef.current.unconfirmedDesktopChoice) return;
+    const submitted: StartGoalInput = {
+      objective: draftRef.current.objective.trim(),
+      repository: draftRef.current.repository.trim(),
+      executorKind: draftRef.current.executorKind,
+      bindingRef: draftRef.current.bindingRef,
+      autonomyHours: 2,
+      operationId: draftRef.current.operationId,
+      ...(draftRef.current.teamMode ? { teamMode: true } : {}),
+    };
+
+    if (savingDrafts.has(submitted.operationId)) return;
+    setSubmissionError(null);
+    let saved: SavedGoal | void;
+    try {
+      const promise = newTool ? submitTool(submitted, send) : send(submitted);
+      savingDrafts.set(submitted.operationId, { promise, draftOnly: send === onSaveDraft });
+      saved = await promise;
+    } catch (error) {
+      reportSubmissionError(submitted.operationId, error);
+      return;
+    } finally {
+      savingDrafts.delete(submitted.operationId);
+    }
+
+    // Only this operation owns its persisted draft. A newer edit or
+    // another page keeps its input and location; only the live original
+    // composer may open the saved result.
+    clearPersistedDraft(submitted.operationId);
+    if (clearSavedDraft(submitted.operationId) && saved) onSaved?.(saved);
   }
 
   const form = (
     <form
       className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
-      onSubmit={async (event) => {
+      onSubmit={(event) => {
         event.preventDefault();
-        if (!ready || pickingRef.current || draftRef.current.unconfirmedDesktopChoice) return;
-        const submitted: StartGoalInput = {
-          objective: draftRef.current.objective.trim(),
-          repository: draftRef.current.repository.trim(),
-          executorKind: draftRef.current.executorKind,
-          bindingRef: draftRef.current.bindingRef,
-          autonomyHours: 2,
-          operationId: draftRef.current.operationId,
-          ...(draftRef.current.teamMode ? { teamMode: true } : {}),
-        };
-
-        if (savingDrafts.has(submitted.operationId)) return;
-        setSubmissionError(null);
-        let saved: SavedGoal | void;
-        try {
-          const promise = newTool ? submitTool(submitted) : onSubmit(submitted);
-          savingDrafts.set(submitted.operationId, promise);
-          saved = await promise;
-        } catch (error) {
-          reportSubmissionError(submitted.operationId, error);
-          return;
-        } finally {
-          savingDrafts.delete(submitted.operationId);
-        }
-
-        // Only this operation owns its persisted draft. A newer edit or
-        // another page keeps its input and location; only the live original
-        // composer may open the saved result.
-        clearPersistedDraft(submitted.operationId);
-        if (clearSavedDraft(submitted.operationId) && saved) onSaved?.(saved);
+        void submit(onSubmit);
       }}
     >
       <div className={showAssistants ? "px-3 py-3 [&_textarea]:min-h-28" : "px-3 pt-3"}>
@@ -639,6 +656,11 @@ export function GoalComposer({
             resizeObjectiveTextarea(event.target);
           }}
           onKeyDown={(event) => {
+            if (saveDraft && event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") {
+              event.preventDefault();
+              if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229) void submit(saveDraft);
+              return;
+            }
             // IME composition uses Enter to commit a candidate, not to send.
             // Safari reports the committing keydown with isComposing false and keyCode 229.
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -807,6 +829,14 @@ export function GoalComposer({
             ? `${draft.repository.split("/").pop() || draft.repository}`
             : ""}
         </span>
+        {saveDraft && (
+          <button type="button" disabled={!ready} onClick={() => void submit(saveDraft)}
+            aria-keyshortcuts="Control+S" aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
+            title={blockedReason ?? "保存需求，稍后再开始（Ctrl + S）"}
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-ra-border px-3 text-sm font-medium text-ra-text hover:bg-ra-light focus-visible:outline-2 focus-visible:outline-ra-accent disabled:opacity-60">
+            <FilePenLine className="size-4" aria-hidden />{storing ? "保存中…" : "存草稿"}
+          </button>
+        )}
         <button
           type="submit"
           disabled={!ready}
@@ -834,7 +864,7 @@ export function GoalComposer({
           )}
         >
           {showAssistants && <span>
-            {saving || (newTool && picker.isPending) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
+            {!storing && (saving || (newTool && picker.isPending)) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
           </span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -905,6 +935,7 @@ export function GoalComposer({
       )}
       {blockedReason ? (
         <p
+          role="status"
           id="goal-composer-blocked"
           data-testid="goal-composer-blocked"
           className="px-3 pb-2 text-xs text-ra-text-tertiary"
@@ -955,8 +986,8 @@ export function GoalComposer({
     {form}
     {showAssistants && !planOnly && !needsAssistant && (
       <div className="mt-3 flex flex-wrap justify-between gap-2 px-1 text-[13px] text-ra-text-secondary">
-        <span>{draft.teamMode ? "下一步先查看计划" : "开始后会使用所选账号的额度"}</span>
-        <span className="text-ra-text-tertiary">Enter {draft.teamMode ? "继续" : "开始"} · Shift + Enter 换行</span>
+        <span>{draft.teamMode ? "下一步先查看计划" : saveDraft ? "存草稿不执行，开始后会使用所选账号的额度" : "开始后会使用所选账号的额度"}</span>
+        <span className="text-ra-text-tertiary">{saveDraft && "Ctrl + S 存草稿 · "}Enter {draft.teamMode ? "继续" : "开始"} · Shift + Enter 换行</span>
       </div>
     )}
     {submissionError?.operationId === draft.operationId && renderSubmissionError?.(submissionError.error)}
