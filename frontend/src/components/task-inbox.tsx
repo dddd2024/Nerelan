@@ -16,6 +16,29 @@ interface TaskInboxProps {
   queueHold?: string;
 }
 
+function groupTasks(items: Task[]) {
+  // Only the local receipt changes the grouping. Keep the raw states,
+  // order, and queue policy for every other task.
+  const tasks = items.filter(task => !task.savedCommit);
+  // A queued task waits for a window to dispatch it, not for the Owner: it gets
+  // its own folded group, so 需要你处理 lists only what the Owner can act on.
+  const queuedOnly = (t: Task) => t.state === "WAITING_FOR_OWNER" && !t.blocker;
+  const needsAttention = tasks.filter(
+    (t) => t.state === "READY_FOR_HUMAN" || (t.state === "WAITING_FOR_OWNER" && !queuedOnly(t)),
+  );
+  const queued = tasks.filter(queuedOnly);
+  const running = tasks.filter((t) => t.state === "RUNNING");
+  const recent = tasks.filter(
+    (t) =>
+      t.state !== "WAITING_FOR_OWNER" &&
+      t.state !== "READY_FOR_HUMAN" &&
+      t.state !== "RUNNING",
+  );
+
+  const history = new Set(recent);
+  return { needsAttention, queued, running, recent: items.filter(task => task.savedCommit || history.has(task)) };
+}
+
 /**
  * OpenHands HomeScreen / RecentConversations adaptation.
  *
@@ -69,36 +92,16 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
     );
   }
 
-  // A queued task waits for a window to dispatch it, not for the Owner: it gets
-  // its own folded group, so 需要你处理 lists only what the Owner can act on.
-  const queuedOnly = (t: Task) => t.state === "WAITING_FOR_OWNER" && !t.blocker;
-  const needsAttention = tasks.filter(
-    (t) => t.state === "READY_FOR_HUMAN" || (t.state === "WAITING_FOR_OWNER" && !queuedOnly(t)),
-  );
-  const queued = tasks.filter(queuedOnly);
-  const running = tasks.filter((t) => t.state === "RUNNING");
-  const recent = tasks.filter(
-    (t) =>
-      t.state !== "WAITING_FOR_OWNER" &&
-      t.state !== "READY_FOR_HUMAN" &&
-      t.state !== "RUNNING",
-  );
-
-  // A local Save is a user action after execution. Keep the original
-  // chronological order and the host's raw review state in the record.
-  const pending = needsAttention.filter(t => !t.savedCommit);
-  const recentSet = new Set(recent);
-  const history = tasks.filter(t => t.savedCommit || recentSet.has(t));
-
+  const { needsAttention, queued, running, recent } = groupTasks(tasks);
   return (
     <div data-testid="task-inbox" className="space-y-6">
       <Section
         title="需要你处理"
         testId="section-needs-attention"
         icon={<Flag className="h-4 w-4 text-ra-text-tertiary" />}
-        count={pending.length}
+        count={needsAttention.length}
       >
-        <Cards tasks={pending} />
+        <Cards tasks={needsAttention} />
       </Section>
       <Section
         title="运行中"
@@ -133,9 +136,9 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
         title="最近任务"
         testId="section-recent"
         icon={<Clock className="h-4 w-4 text-ra-text-tertiary" />}
-        count={history.length}
+        count={recent.length}
       >
-        <Cards tasks={history} />
+        <Cards tasks={recent} />
       </Section>
     </div>
   );
