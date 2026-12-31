@@ -185,3 +185,61 @@ def test_stale_background_or_wrong_store_never_reused(installed, monkeypatch):
     monkeypatch.setattr(d, "service", lambda *args: pytest.fail("do not reuse"))
     with pytest.raises(launcher.Refused, match="unknown process"):
         d.open()
+
+
+def cleanup_record(d, count):
+    # dev-up's failure cleanup omits stopped_at. It writes only the groups
+    # actually created, in order, with their Windows job shutdown receipts.
+    children = []
+    for pid, name in enumerate(["combined-trusted-host", "frontend-vite"][:count], 31):
+        job = f"Local\\Nerelan-devup-{pid}-134431751275613663-" + "c" * 32
+        birth = "2026-12-31T03:18:47.5613663-04:00"
+        children.append({"name": name, "pid": pid, "expected_exe": "cmd.exe", "wrapped": True,
+                         "start_time": birth, "job_name": job, "outcome": "stopped",
+                         "stop_diagnostics": {"stop_method": "windows_job", "completed": True, "job_name": job,
+                                              "root_pid": pid, "root_start_time": birth,
+                                              "active_remaining": 0, "error": None}})
+    return {"repo_dir": str(d.repo), "source_dir": str(d.repo), "children": children}
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_start_failure_cleanup_restores_program_and_preserves_history(installed, monkeypatch, count):
+    d, (a, b), (_, receipt) = installed
+    d.register(receipt, b)
+    d.runtime.parent.mkdir()
+
+    def failed():
+        assert d.checkout() == b
+        launcher.atomic(d.runtime, cleanup_record(d, count))
+        raise launcher.Refused("startup failed")
+
+    monkeypatch.setattr(d, "open", failed)
+    with pytest.raises(launcher.Refused, match="回到原程序"):
+        d.switch(b)
+    assert d.checkout() == d.catalog()["selected"] == a
+    with closing(d.database()) as db:
+        assert db.execute("select status from tasks").fetchall() == [("READY_FOR_REVIEW",)]
+    assert d.stopped(a)
+    monkeypatch.setattr(d, "open", lambda: None)
+    d.switch(b)
+    d.switch(a)
+    assert d.checkout() == d.catalog()["selected"] == a
+
+
+def test_stop_receipt_rejects_incomplete_or_foreign_groups(installed, monkeypatch):
+    d, (a, _), _ = installed
+    d.runtime.parent.mkdir()
+    for level, key, value in [
+        (0, "repo_dir", str(d.root)), (0, "source_dir", str(d.root)), (0, "children", []),
+        (1, "wrapped", False), (1, "name", "unknown"), (1, "outcome", "stop_failed"),
+        (2, "job_name", "another job"), (2, "completed", False), (2, "root_pid", 999),
+        (2, "active_remaining", 1), (2, "active_remaining", None), (2, "root_start_time", ""),
+    ]:
+        r = cleanup_record(d, 2)
+        r["stopped_at"] = "2026-12-31"
+        (r, r["children"][1], r["children"][1]["stop_diagnostics"])[level][key] = value
+        launcher.atomic(d.runtime, r)
+        assert not d.stopped(a), key
+    launcher.atomic(d.runtime, cleanup_record(d, 1))
+    monkeypatch.setattr(d, "running", lambda sha: {"client_ui_ready": True})
+    assert not d.stopped(a)

@@ -82,6 +82,30 @@ def idle(db):
                 "还有任务、执行窗口或领取记录未结束。请在日常版中确认后再切换。")
 
 
+def stopped_receipt(record, repo):
+    # Both dev-down and the dev-up failure path retain the Windows job
+    # diagnostics. Startup can fail before the frontend group exists.
+    if record.get("repo_dir") != str(repo) or record.get("source_dir") != str(repo):
+        return False
+    children = record.get("children")
+    if not isinstance(children, list) or len(children) not in (1, 2):
+        return False
+    for child, name in zip(children, ("combined-trusted-host", "frontend-vite")):
+        proof = child.get("stop_diagnostics") or {}
+        job, pid = child.get("job_name"), child.get("pid")
+        if not (child.get("name") == name and child.get("wrapped") is True
+                and type(pid) is int and pid > 0 and isinstance(job, str)
+                and re.fullmatch(rf"Local\\Nerelan-devup-{pid}-[0-9]+-[0-9a-f]{{32}}", job)
+                and child.get("outcome") in ("stopped", "already_exited")
+                and proof.get("stop_method") == "windows_job" and proof.get("job_name") == job
+                and proof.get("root_pid") == pid and child.get("start_time")
+                and proof.get("root_start_time") == child["start_time"]
+                and proof.get("completed") is True and not proof.get("error")
+                and type(proof.get("active_remaining")) is int and proof["active_remaining"] == 0):
+            return False
+    return True
+
+
 class Daily:
     def __init__(self, root):
         self.root = root.resolve()
@@ -229,9 +253,7 @@ class Daily:
             return False
         if not self.runtime.exists():
             return True
-        record = read(self.runtime)
-        return bool(record.get("stopped_at") and len(record["children"]) == 2 and all(
-            proc.get("outcome") in ("stopped", "already_exited") for proc in record["children"]))
+        return stopped_receipt(read(self.runtime), self.repo)
 
     def stop_idle(self, data):
         old = data["selected"]
