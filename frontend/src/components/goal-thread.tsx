@@ -147,12 +147,46 @@ function AttemptHeaderPart(props: DataMessagePartProps) {
 }
 
 function NotePart(props: DataMessagePartProps) {
-  const data = props.data as { text: string; taskId?: string };
+  const data = props.data as { text: string; taskId?: string; fold?: string };
+  if (data.fold && data.taskId) return (
+    <details className="my-1.5 text-[13px] text-ra-text-secondary">
+      <summary className="w-fit cursor-pointer rounded py-1 hover:text-ra-text focus-visible:outline-2">
+        {data.fold} · 记录已截断
+      </summary>
+      <pre className="mt-1 max-h-44 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-ra-light p-3 text-xs">{data.text}</pre>
+      <Link className="text-ra-accent hover:underline" to={"/runs?task=" + encodeURIComponent(data.taskId)}>查看本次运行详情</Link>
+    </details>
+  );
   return (
     <p className="my-1 text-xs text-ra-text-tertiary">
       {data.text}
       {data.taskId && <Link to={`/runs?task=${encodeURIComponent(data.taskId)}`} className="ml-1 text-ra-accent hover:underline">查看本次运行详情</Link>}
     </p>
+  );
+}
+
+function AnswerTable(props: DataMessagePartProps) {
+  const { rows, source } = props.data as { rows: string[][]; source: string };
+  return (
+    <div className="my-3 min-w-0">
+      <div className="overflow-x-auto rounded-xl border border-ra-border">
+        <table className="w-full text-left text-sm leading-6" aria-label="助手答复中的表格">
+          <thead className="bg-ra-light text-ra-text">
+            <tr>{rows[0].map((cell, col) =>
+              <th scope="col" key={col} className="min-w-28 px-3 py-2 font-medium">{cell}</th>)}</tr>
+          </thead>
+          <tbody className="divide-y divide-ra-border bg-ra-input">
+            {rows.slice(1).map((row, index) => <tr key={index}>
+              {row.map((cell, col) => <td key={col} className="px-3 py-2.5 align-top [overflow-wrap:anywhere]">{cell}</td>)}
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+      <details className="mt-1 text-xs text-ra-text-tertiary">
+        <summary className="w-fit cursor-pointer py-1 hover:text-ra-text">查看表格原文</summary>
+        <pre className="max-h-48 overflow-auto p-2">{source}</pre>
+      </details>
+    </div>
   );
 }
 
@@ -243,7 +277,7 @@ function AssistantMessage() {
           Text: Prose,
           tools: { Fallback: ToolRow },
           ToolGroup,
-          data: { by_name: { attempt: AttemptHeaderPart, note: NotePart, files: FilesPart, stop: StopPart } },
+          data: { by_name: { attempt: AttemptHeaderPart, note: NotePart, table: AnswerTable, files: FilesPart, stop: StopPart } },
         }}
       />
     </MessagePrimitive.Root>

@@ -69,6 +69,31 @@ function attemptState(attempt: PlatformTimelineAttempt): AttemptHeader["state"] 
 
 type Part = Exclude<ThreadMessageLike["content"], string>[number];
 
+function answerParts(attempt: PlatformTimelineAttempt): Part[] {
+  const answer = attempt.summary ?? "";
+  if (!answer) return [];
+  const plain: Part[] = [{ type: "text", text: cleanSpeech(answer) }];
+  if (!Array.isArray(attempt.summary_tables) || !attempt.summary_tables.length) return plain;
+  const lines = answer.split(/\r\n?|\n/);
+  const parts: Part[] = [];
+  let cursor = 0;
+  for (const table of attempt.summary_tables) {
+    if (!table || !Number.isInteger(table.start) || !Number.isInteger(table.end)) return plain;
+    const { start, end, rows } = table;
+    if (start < cursor || end > lines.length || !Array.isArray(rows) || rows.length < 2
+      || end - start !== rows.length + 1 || !rows.every(row => Array.isArray(row) && row.length > 0
+        && row.length === rows[0].length && row.every(cell => typeof cell === "string"))) return plain;
+    const before = cleanSpeech(lines.slice(cursor, start).join("\n"));
+    if (before) parts.push({ type: "text", text: before });
+    parts.push({ type: "data-table", id: attempt.task_id + "-table-" + start,
+      data: { rows, source: lines.slice(start, end).join("\n") } });
+    cursor = end;
+  }
+  const tail = cleanSpeech(lines.slice(cursor).join("\n"));
+  if (tail) parts.push({ type: "text", text: tail });
+  return parts;
+}
+
 function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttempt, role?: string, switching = false): Part[] {
   const header: AttemptHeader = {
     step: stepTitle(step.title, role),
@@ -112,9 +137,20 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
         parts.push({ type: "data-note", id: event.id, data: { text: `执行受阻：${detail}` } });
       }
     } else if (event.category === "DIAGNOSTIC") {
+      // Keep the exact clipped text available. Do not fold failures,
+      // different attempts or structured tool observations.
+      const compact = event.type === "EXECUTOR_PROGRESS" && event.task_id === attempt.task_id
+        && (!event.status || event.status === "UNKNOWN") && !event.progress_kind && !event.tool_phase
+        && !event.evidence_ref && !event.command && !event.test && !event.path && !event.command_summary;
+      const text = goalObservation(event);
+      const excerpt = event.description?.replace(/\.\.\.\[TRUNCATED\]$/, "").trimEnd();
+      const fold = compact && event.description?.endsWith("...[TRUNCATED]") && (
+        excerpt.length >= 40 && attempt.summary?.startsWith(excerpt) ? "答复摘录"
+          : text.startsWith("PowerShell · ") && event.description.startsWith('"') ? "PowerShell 命令" : null
+      );
       parts.push({ type: "data-note", id: event.id, data: repeats > 1
         ? { text: "收到 " + repeats + " 条 Codex 活动记录", taskId: attempt.task_id }
-        : { text: goalObservation(event) } });
+        : fold ? { text, fold, taskId: attempt.task_id } : { text } });
     } else if (TOOL_CATEGORIES.has(String(event.category)) || event.type === "EXECUTOR_PROGRESS") {
       const args: ToolArgs = { category: String(event.category), detail: eventDetail(event) || event.title };
       parts.push({ type: "tool-call", toolCallId: event.id, toolName: String(event.category).toLowerCase(), args, result: "done" });
@@ -141,7 +177,7 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
     parts.push({ type: "data-files", id: `${attempt.task_id}-files`, data });
   }
   // The agent's final answer is prose like the rest of its turn.
-  if (attempt.summary) parts.push({ type: "text", text: cleanSpeech(attempt.summary) });
+  parts.push(...answerParts(attempt));
   if (reason) {
     const stop: AttemptStop = {
       ...reason, planTaskId: step.plan_task_id, checks: checkSummary(reason.detail),

@@ -232,7 +232,7 @@ describe("goalThread", () => {
     const content = parts(goalThread(g, t).messages[1]);
     expect(content).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "n", data: { text: "收到 Codex 活动记录" } }),
-      expect.objectContaining({ id: "c", data: { text: 'PowerShell · "git status ...[TRUNCATED]' } }),
+      expect.objectContaining({ id: "c", data: { text: 'PowerShell · "git status ...[TRUNCATED]', fold: "PowerShell 命令", taskId: "t" } }),
       expect.objectContaining({ id: "s", text: cmd.replace("...[TRUNCATED]", "…") }),
       expect.objectContaining({ id: "e", data: { text: expect.stringContaining("WindowsApps") } }),
     ]));
@@ -373,4 +373,38 @@ describe("goalThread", () => {
     expect(thread.running).toBe(false);
     expect(thread.steps).toEqual([]);
   });
+});
+
+it("keeps answer tables in context and falls back to the full text on malformed ranges", () => {
+  const g = goal([{ task_id: "t", plan_task_id: "S", status: "READY_FOR_REVIEW", title: "核对" }]);
+  const summary = "第一段\n\n| 输入 | 结果 |\n|---|---|\n| 测试 | 未通过 |\n\n最后一段";
+  const table = { start: 2, end: 5, rows: [["输入", "结果"], ["测试", "未通过"]] };
+  const content = (tables: typeof table[]) => parts(goalThread(g, timeline([{
+    plan_task_id: "S", title: "核对", status: "READY_FOR_REVIEW",
+    attempts: [attempt(1, "t", "READY_FOR_REVIEW", { summary, summary_tables: tables })],
+  }])).messages[1]);
+  expect(content([table]).slice(-3)).toEqual([
+    { type: "text", text: "第一段" },
+    expect.objectContaining({ type: "data-table", data: { rows: table.rows, source: summary.split("\n").slice(2, 5).join("\n") } }),
+    { type: "text", text: "最后一段" },
+  ]);
+  for (const invalid of [[table, table], [{ ...table, end: 7 }], [{ ...table, rows: [["输入"], ["a", "b"]] }]]) {
+    expect(content(invalid).slice(1)).toEqual([{ type: "text", text: summary }]);
+  }
+});
+
+it("folds only the exact clipped prefix of the same answer and keeps errors and streams visible", () => {
+  const prefix = "A careful report on the result and what remains unverified";
+  const description = prefix + "...[TRUNCATED]";
+  const events = [{}, { status: "FAILED" }, { task_id: "other" }, { progress_kind: "stream" }, { description: "other " + description }]
+    .map((extra, i) => event(String(i), "DIAGNOSTIC", { description, ...extra }));
+  const g = goal([{ task_id: "t", plan_task_id: "S", status: "READY_FOR_REVIEW", title: "Review" }]);
+  const summary = prefix + " after the last change.";
+  const out = parts(goalThread(g, timeline([{ plan_task_id: "S", title: "Review", status: "READY_FOR_REVIEW",
+    attempts: [attempt(1, "t", "READY_FOR_REVIEW", { summary, events })] }])).messages[1]);
+  const notes = out.filter(p => p.type === "data-note");
+  expect(notes).toHaveLength(5);
+  expect(notes[0]).toMatchObject({ data: { text: description, fold: "答复摘录", taskId: "t" } });
+  for (const note of notes.slice(1)) expect(note).not.toHaveProperty("data.fold");
+  expect(out.at(-1)).toEqual({ type: "text", text: summary });
 });

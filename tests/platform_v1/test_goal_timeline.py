@@ -210,3 +210,38 @@ def test_finished_attempts_carry_fewer_events_than_the_current_one(monkeypatch):
     first, current = step["attempts"]
     assert len(first["events"]) == 3 and first["events_truncated"]
     assert len(current["events"]) == 8
+
+
+def test_answer_table_uses_only_redacted_public_summary_and_keeps_source():
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    store = TaskStore(":memory:")
+    try:
+        model = RunReadModel(store=store, control_store=PlatformControlStore(store))
+        task = store.create_task(title="Inspect")
+        raw = "结果\n\n| 文件 | 描述 |\n|---|---|\n| `样例.txt` | 未测试 |\n| 文本 | Authorization: Bearer abcdefghijklmnop |\n\n尾注"
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="OpenCode response",
+                        metadata={"final_text": raw, "executor_kind": "opencode"})
+        goal = {"id": "g", "tasks": [], "task_links": [
+            {"task_id": task.id, "plan_task_id": "T", "title": "Inspect", "status": "READY_FOR_REVIEW"}]}
+        before = store._conn.total_changes
+        record = model.goal_timeline(goal)["steps"][0]["attempts"][0]
+        assert "| 文件 | 描述 |" in record["summary"] and record["summary"].endswith("尾注")
+        assert "abcdefghijklmnop" not in json.dumps(record)
+        table, = record["summary_tables"]
+        assert (table["start"], table["end"]) == (2, 6)
+        assert table["rows"][:2] == [["文件", "描述"], ["样例.txt", "未测试"]]
+        assert "REDACTED" in table["rows"][2][1]
+        assert store._conn.total_changes == before
+    finally:
+        store._conn.close()
+
+
+def test_answer_tables_leave_code_quotes_and_irregular_rows_as_original_text():
+    from reverse_agent.platform_v1.nerelan_answer import answer_tables
+    simple = "a | b\n--|--\n1 | 2"
+    assert answer_tables(simple)[0]["rows"] == [["a", "b"], ["1", "2"]]
+    for content in ("~~~\n" + simple + "\n~~~", "> " + simple.replace("\n", "\n> "),
+                    simple + " | hidden", simple + "\nshort", "plain text", "a|" * 300):
+        assert answer_tables(content) == []
+    escaped = r"| a\|b | c |" + "\n|---|---|\n|A|B|"
+    assert answer_tables(escaped)[0]["rows"][0] == ["a|b", "c"]
