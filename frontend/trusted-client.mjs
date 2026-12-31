@@ -23,7 +23,11 @@ export function validateConfiguration(input) {
   const frontend = base(input.frontend_url);
   const api = base(input.task_api_url);
   if (frontend === api) throw new Error('client_configuration_invalid');
-  return Object.freeze({ frontend, api, capability: input.capability });
+  const daily = input.daily_sha;
+  if (daily !== undefined && (typeof daily !== 'string' || daily.length !== 40 || !/^[a-f0-9]{40}$/.test(daily))) {
+    throw new Error('client_configuration_invalid');
+  }
+  return Object.freeze({ frontend, api, capability: input.capability, daily });
 }
 
 export async function forwardTaskRequest(request, config, { timeout } = {}) {
@@ -187,6 +191,18 @@ async function waitFrontend(origin) {
   throw new Error('client_frontend_unavailable');
 }
 
+// Navigation also succeeds on an empty shell or a Vite error page. Require
+// the mounted app's version check in addition to the launcher's own checks.
+// No broker configuration, credentials or expected identity enter the page.
+export async function waitForDailyPage(page, revision) {
+  if (revision === undefined) return;
+  const result = await page.waitForFunction(() => {
+    if (document.querySelector('vite-error-overlay')) return 'failed';
+    return document.querySelector('#root [data-daily-ready]')?.getAttribute('data-daily-ready') || false;
+  }, null, { timeout: 15000 });
+  if (await result.jsonValue() !== revision) throw new Error('daily_page_unavailable');
+}
+
 async function runClient() {
   let browser;
   let stopped = process.stdin.readableEnded;
@@ -211,6 +227,7 @@ async function runClient() {
     // this private client session. Observe it before navigation can close it.
     const pageClosed = new Promise((resolve) => page.once('close', resolve));
     await page.goto(config.frontend);
+    await waitForDailyPage(page, config.daily);
     process.stdout.write(JSON.stringify({ state: 'ready', pid: process.pid }) + '\n');
     await Promise.race([stopping, pageClosed, new Promise((resolve) => browser.once('disconnected', resolve))]);
   } catch {

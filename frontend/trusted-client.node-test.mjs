@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep, basename } from 'node:path';
-import { validateConfiguration, forwardTaskRequest, handleRoute, privateConfiguration } from './trusted-client.mjs';
+import { validateConfiguration, forwardTaskRequest, handleRoute, privateConfiguration, waitForDailyPage } from './trusted-client.mjs';
 
 const token = 'a'.repeat(64);
 const frontend = 'http://127.0.0.1:4173';
@@ -255,4 +255,39 @@ test('configuration rejects non-loopback and credential URLs', () => {
   for (const url of ['https://127.0.0.1:4173', 'http://evil.example:4173', 'http://u:p@127.0.0.1:4173', frontend + '?cap=' + token]) {
     assert.throws(() => validateConfiguration({ frontend_url: url, task_api_url: 'http://127.0.0.1:8766', capability: token }), /client_configuration_invalid/);
   }
+});
+
+test('daily readiness requires the matching rendered revision, never just navigation', async () => {
+  const sha = '1'.repeat(40);
+  const packet = { frontend_url: frontend, task_api_url: 'http://127.0.0.1:9266', capability: token };
+  for (const daily_sha of ['', 'bad', 'a'.repeat(39), 'f'.repeat(40) + '\\n', null, [sha]]) {
+    assert.throws(() => validateConfiguration({ ...packet, daily_sha }), /client_configuration_invalid/);
+  }
+  await waitForDailyPage({}, validateConfiguration(packet).daily);
+  const { daily } = validateConfiguration({ ...packet, daily_sha: sha });
+  assert.equal(daily, sha);
+  let rendered = null;
+  let overlay = false;
+  const page = { async waitForFunction(read, arg, options) {
+    assert.equal(arg, null);
+    assert.ok(options.timeout > 0);
+    globalThis.document = { querySelector(selector) {
+      if (selector === 'vite-error-overlay') return overlay;
+      assert.equal(selector, '#root [data-daily-ready]');
+      return rendered === null ? null : { getAttribute: () => rendered };
+    } };
+    try {
+      const state = read();
+      if (state === false) throw new Error('still_waiting');
+      return { jsonValue: async () => state };
+    } finally { delete globalThis.document; }
+  } };
+  await assert.rejects(waitForDailyPage(page, daily), /still_waiting/);
+  rendered = '2'.repeat(40);
+  await assert.rejects(waitForDailyPage(page, daily), /daily_page_unavailable/);
+  rendered = sha;
+  overlay = true;
+  await assert.rejects(waitForDailyPage(page, daily), /daily_page_unavailable/);
+  overlay = false;
+  await waitForDailyPage(page, daily);
 });
