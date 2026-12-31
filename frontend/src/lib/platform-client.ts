@@ -381,6 +381,7 @@ export type DesktopAssistant = "codex" | "claude_code";
 export type DesktopAssistantStatus = Partial<Record<DesktopAssistant, string>>;
 
 export interface PlatformStatus {
+  daily?: { running: string | null; latest: string | null };
   desktop_assistants?: DesktopAssistantStatus;
   magpie?: { status: string; reason: string; last_probe_at: string | null; model_count: number };
   service: string;

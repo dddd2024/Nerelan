@@ -23,6 +23,21 @@ Nerelan helps people describe a change, try it in a separate workspace and keep 
 7. Inspect the changed files, validation evidence and actual workspace. Open **变更文件** in a finished task and expand a file to compare its original and new line numbers. Before local save this is a live view of the task copy. After save the comparison uses the recorded Git commit and its parent, even if the task copy is gone. The page identifies unavailable, hidden and truncated content. Only UTF-8 text up to 512 KiB and 5,000 lines per side is previewed. A finished run or clean `git diff --check` alone does not verify behavior. For local delivery, check **查看文件夹和保存前的检查** for the selected project. A configured test runs project code in the task worktree at delivery time. The picker can recognize pytest or a root npm test script using `node --test` or `vitest run`. Projects without a check can be registered now and reselected later. Existing host checks are preserved. After **检查并保存到本机**, use **取出新版** or **取回改动前的版本** on Windows. Choose a folder outside the original project. Nerelan copies the selected version's tracked files to a new subfolder and opens it, leaving the original project alone. This does not install dependencies or run the software. Links and submodules are unsupported. For GitHub projects, **发布草稿 PR** requires a matching active window with `open_draft_pr` and write access. Automatic publication additionally needs a checked artifact handoff to review.
 8. For your own stack, use `.\dev-down.ps1` from the launcher checkout. Closing the window alone leaves services running. Keep shared or research hosts running.
 
+### Windows 日常版
+
+在已安装的日常副本上，桌面和登录启动项使用同一个 **Nerelan 日常版（隔离）**。左下角显示当前运行和最新已验收版本，点开可核对客户端和后台的完整提交。项目的“第几版”是作品历史，与程序版本分开。早期版本没有侧栏版本号，可从 Windows 开始菜单打开 **Nerelan 版本管理** 核对。
+
+升级或回滚时，先结束任务，关闭日常版窗口。打开 **Nerelan 版本管理**，选中列表中的版本并确认。程序只切换专用 Git 工作树，复用原任务库和成果。已有改动、活动领取、未结束的执行窗口、端口归属不明或备份失败会阻止切换。启动失败且能确认服务已停时自动切回原程序版本。状态不明时保留现场，先查日常目录下的 logs/daily.log。
+
+**维护已验收版本**　管理员把 scripts/windows 中的 Nerelan-start.ps1、NerelanDaily.py 和 NerelanDailyWindow.py 一起安装到日常目录的 tools 下，独立于其 Nerelan 检出目录。普通入口运行该脚本，管理入口加 -Manage。此入口只管理已安装的隔离副本，需要独立的 detached Git 工作树、已安装的前端依赖和已有的 state/tasks.sqlite3。固定使用本机端口 4517、9266、9265。
+
+维护者在独立工作树完成 Windows 验收、独审和 CI 后，核对实际合并树与受测树一致，获取 origin/main，再用本地可信的 PR 验收记录显式登记。记录含 pr、head、merge、tree、independentReview 评论链接列表和 checks 检查结果列表（name、result）。登记是维护者对 Windows 验收的明确确认，不从网页或 main 自动推断，依赖变化需单独验证安装。登记只扩充可选列表，不选择新版。普通启动不访问 GitHub 获取更新。
+
+```powershell
+python -I -B .\tools\NerelanDaily.py --register .\PR-123.json --windows-verified $VerifiedMergeSha
+python -I -B .\tools\NerelanDaily.py --status
+```
+
 ### Requirements
 
 - Windows with PowerShell for these launcher scripts.
