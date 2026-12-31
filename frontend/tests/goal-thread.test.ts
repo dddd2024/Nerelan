@@ -204,6 +204,27 @@ describe("goalThread", () => {
       startedAt: "2026-11-01T10:00:00Z", state: "running", live: "WAITING" });
   });
 
+  it("shortens Windows launch paths only in activity notes, keeping commands and speech distinct", () => {
+    const cmd = '"C:\\\\Program Files\\\\WindowsApps\\\\Codex\\\\pwsh.exe" -Command "git status ...[TRUNCATED]';
+    const events = [
+      event("n", "DIAGNOSTIC", { title: "Codex", description: "Codex activity" }),
+      event("c", "DIAGNOSTIC", { description: cmd }),
+      event("s", "DIAGNOSTIC", { description: cmd, progress_kind: "text" }),
+      event("e", "DIAGNOSTIC", { description: "无法运行 " + cmd }),
+    ];
+    const g = goal([{ task_id: "t", plan_task_id: "S", status: "RUNNING", title: "检查" }]);
+    const t = timeline([{ plan_task_id: "S", title: "检查", status: "RUNNING",
+      attempts: [attempt(1, "t", "RUNNING", { events, events_total: events.length })] }]);
+    const content = parts(goalThread(g, t).messages[1]);
+    expect(content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "n", data: { text: "收到 Codex 活动记录" } }),
+      expect.objectContaining({ id: "c", data: { text: 'PowerShell · "git status ...[TRUNCATED]' } }),
+      expect.objectContaining({ id: "s", text: cmd.replace("...[TRUNCATED]", "…") }),
+      expect.objectContaining({ id: "e", data: { text: expect.stringContaining("WindowsApps") } }),
+    ]));
+    expect(events[1].description).toBe(cmd);
+  });
+
   it("turns tool events into tool-call parts and speech into text, in order", () => {
     const g = goal([{ task_id: "a1", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]);
     const t = timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING", attempts: [attempt(1, "a1", "RUNNING", { events: [

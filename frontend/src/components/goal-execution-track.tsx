@@ -3,7 +3,8 @@ import { ArrowUpRight, Check, CircleAlert, Clock3, FileCode2, Radio, Square, Act
 import { Link } from "react-router";
 import type { PlatformTimelineStep, PlatformTimelineAttempt, PlatformRunActivityEvent } from "@/lib/platform-client";
 import { EXECUTOR_LABELS } from "@/components/goal-progress";
-import { eventDetail, failureText, meaningfulEvents, modelName, readableAgent } from "@/lib/run-explain";
+import { goalObservation } from "@/components/goal-timeline";
+import { failureText, meaningfulEvents, modelName, readableAgent } from "@/lib/run-explain";
 import { stepTitle } from "@/lib/goal-view";
 import { activityCategoryLabel, activityTitleRestatesCategory, livenessLabel } from "@/lib/run-vocabulary";
 import { runtimeMessage } from "@/lib/runtime-labels";
@@ -100,6 +101,9 @@ const workCategories = new Set(["READ", "SEARCH", "EDIT", "COMMAND", "TEST", "VE
 
 function observationName(event: PlatformRunActivityEvent) {
   const actor = readableAgent(event);
+  if (event.category === "VERIFY" && activityTitleRestatesCategory(event.category, event.title)) {
+    return actor || activityCategoryLabel(event.category);
+  }
   if (event.category !== "READ" && event.category !== "EDIT") return actor || event.title || "最近记录";
   // Keep the action first so a long actor cannot hide a change on the same file.
   const verb = activityCategoryLabel(event.category);
@@ -393,7 +397,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
       ? "活动待确认" : attempt?.live?.state ? livenessLabel(attempt.live.state) : "运行状态已记录") : status.label;
     const node = graphNodes.get(step.plan_task_id);
     const eventName = event ? observationName(event) : "";
-    const observed = event ? eventDetail(event) || event.title : "";
+    const observed = event ? goalObservation(event) : "";
     if (mapMode && node) {
       // Path text is displayed at filename granularity in the compact map.
       // The complete recorded value remains in the tooltip and accessible text.
@@ -451,7 +455,9 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
     );
   };
   return (
-    <section ref={stageRef} className="goal-execution-track" data-view={mapMode ? "map" : "rail"} aria-label="执行轨迹" data-testid="goal-execution-track">
+    <section ref={stageRef} className="goal-execution-track"
+      data-single={rows.length === 1 && !mapMode && (!plan || plan.length <= 1) ? "" : undefined}
+      data-view={mapMode ? "map" : "rail"} aria-label="执行轨迹" data-testid="goal-execution-track">
       <header className="track-heading">
         <div className="track-heading-label">
           <span className="track-mark" aria-hidden="true"><Activity size={19} strokeWidth={1.7}/></span>

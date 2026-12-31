@@ -9,7 +9,7 @@
 import { quotaResetKey, quotaResetText } from "@/lib/quota-reset";
 import type { ThreadMessageLike } from "@assistant-ui/react";
 import type { PlatformGoal, PlatformRunActivityEvent, PlatformTimelineAttempt, PlatformTimelineStep } from "@/lib/platform-client";
-import { checkSummary, mergeTimelineSteps, hostRetried, cleanSpeech } from "@/components/goal-timeline";
+import { checkSummary, goalObservation, mergeTimelineSteps, hostRetried, cleanSpeech } from "@/components/goal-timeline";
 import { statusFor } from "@/components/goal-progress";
 import { eventDetail, failureText, meaningfulEvents, modelName } from "@/lib/run-explain";
 import { objectiveText, stepTitle } from "@/lib/goal-view";
@@ -106,7 +106,7 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
         parts.push({ type: "data-note", id: event.id, data: { text: `执行受阻：${detail}` } });
       }
     } else if (event.category === "DIAGNOSTIC") {
-      parts.push({ type: "data-note", id: event.id, data: { text: eventDetail(event) || event.title } });
+      parts.push({ type: "data-note", id: event.id, data: { text: goalObservation(event) } });
     } else if (TOOL_CATEGORIES.has(String(event.category)) || event.type === "EXECUTOR_PROGRESS") {
       const args: ToolArgs = { category: String(event.category), detail: eventDetail(event) || event.title };
       parts.push({ type: "tool-call", toolCallId: event.id, toolName: String(event.category).toLowerCase(), args, result: "done" });
