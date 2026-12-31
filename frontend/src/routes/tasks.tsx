@@ -1,7 +1,9 @@
 import { Link, useSearchParams } from "react-router";
 import { useEffect, useMemo } from "react";
-import { ListChecks } from "lucide-react";
+import { FolderOpen, ListChecks } from "lucide-react";
 import { useRegisteredProjects } from "@/hooks/use-projects";
+import { EmptyState } from "@/components/empty-state";
+import { projectName } from "@/components/project-links";
 import { ProjectVersions } from "@/components/project-versions";
 import { useTasks } from "@/hooks/use-tasks";
 import { usePlatformStatus } from "@/hooks/use-platform";
@@ -19,7 +21,9 @@ export function TasksPage() {
   const [searchParams] = useSearchParams();
   const repository = searchParams.get("repository")?.trim() ?? "";
   const { data: projects, canChooseLocal } = useRegisteredProjects();
-  const local = projects?.find((project) => project.mode === "local" && project.repository === repository);
+  const registered = projects?.find(project => project.repository === repository);
+  const local = registered?.mode === "local" ? registered : undefined;
+  const folder = registered?.mode === "directory" ? registered : undefined;
   const filtered = useMemo(
     () =>
       repository && data
@@ -73,6 +77,21 @@ export function TasksPage() {
         <summary className="mb-3 w-fit cursor-pointer text-sm text-ra-text-secondary">查看这个项目的任务记录</summary>
         {inbox}
       </details>
+    </PageSurface>
+  );
+
+  if (folder) return (
+    <PageSurface data-testid="tasks-page" measureClassName="max-w-[820px]">
+      <div data-testid="tasks-repository-filter">
+        <PageHeader title={projectName(folder)} icon={FolderOpen} className="break-all"
+          description={<><span className="font-medium">普通文件夹 · 任务记录</span><br />{folder.repoDir}</>}
+          actions={<Link to="/tasks" className="rounded-lg px-3 py-2 text-sm text-ra-text-secondary hover:bg-ra-tertiary">查看全部任务</Link>} />
+      </div>
+      {canChooseLocal && filtered?.length === 0 && !isLoading && !isError ? (
+        <EmptyState title="这个文件夹还没有任务"
+          description="请在首页的「切换已有项目」中选择上面的路径。普通文件夹没有 Git 版本记录。"
+          action={<Link to="/" className="inline-flex rounded-lg bg-ra-accent px-4 py-2 text-sm text-ra-base hover:bg-ra-accent-hover">回到首页</Link>} />
+      ) : inbox}
     </PageSurface>
   );
 

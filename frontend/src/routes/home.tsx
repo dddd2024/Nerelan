@@ -5,7 +5,7 @@ import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { StopLocalTask } from "@/components/stop-local-task";
 import { taskProjectHref } from "@/lib/task-project";
-import { ProjectLinks, projectName, splitProjects } from "@/components/project-links";
+import { ProjectLinks, projectDestination, projectName, splitProjects } from "@/components/project-links";
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
@@ -280,7 +280,7 @@ export function HomePage() {
           >
             {resetSignal}
           </p>}
-          <ProjectLinks projects={projects} />
+          <ProjectLinks projects={projects} desktop={canChooseLocal} />
 
           {((!projects.length && (!canChooseLocal || !goalsQuery.isSuccess)) || recent.length > 0 || goalsQuery.isError) && <section
             data-testid="recent-goals-section"
@@ -360,7 +360,7 @@ export function HomePage() {
                 </a>
               ) : null}
               {localProject ? <Link to={taskProjectHref(localProject.repository)!} className="truncate hover:underline">
-                {projectName(localProject)} · 版本和草稿
+                {projectName(localProject)} · {projectDestination(localProject)}
               </Link> : <span className="truncate">{detailGoal.repository}</span>}
             </p>
           ) : null}
