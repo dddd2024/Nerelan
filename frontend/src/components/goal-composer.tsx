@@ -833,8 +833,8 @@ export function GoalComposer({
         <p
           id="goal-composer-selector-help"
           data-testid="goal-composer-selector-help"
-          className={cn("px-3 pb-2 leading-4 text-ra-text-tertiary [overflow-wrap:anywhere]",
-            showAssistants ? "text-xs" : "text-[11px]")}
+          className={cn("px-3 pb-2 text-ra-text-tertiary [overflow-wrap:anywhere]",
+            showAssistants ? "text-xs" : "text-[11px]", "leading-4")}
         >
           {draft.teamMode
             ? draft.executorKind === "deterministic_fixture"
