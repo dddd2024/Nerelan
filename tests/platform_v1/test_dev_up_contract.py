@@ -171,6 +171,42 @@ Get-PortProcess __PORT__
 
 
 @requires_windows_powershell
+def test_native_listener_snapshot_checks_exact_owner_port_and_wildcard():
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. '__DOWN__' -FunctionsOnly
+Initialize-OwnedJobType
+$tree = [Management.Automation.Language.Parser]::ParseFile('__UP__', [ref]$null, [ref]$null)
+foreach($name in 'Is-PortInUse','Get-PortProcess') {
+  $fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq $name }, $true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+}
+function Get-NetTCPConnection { throw 'must use the native table when available' }
+$local = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$wild = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any,0)
+try {
+  $local.Start()
+  $wild.Start()
+  $port = $local.LocalEndpoint.Port
+  if (!(Is-PortInUse $port) -or (Get-PortProcess $port) -ne $PID) { throw 'self not recognized' }
+  if (!(Is-PortInUse $wild.LocalEndpoint.Port) -or (Get-PortProcess $wild.LocalEndpoint.Port)) {
+    throw 'wildcard must block startup without proving loopback identity'
+  }
+  if ((Get-PortProcess __FOREIGN__) -ne __PID__) { throw 'wrong foreign owner' }
+  $local.Stop()
+  if ([NerelanOwnedJob]::LoopbackPid($port) -ne 0) { throw 'stale owner' }
+} finally { $local.Stop(); $wild.Stop() }
+""".replace("__DOWN__", str(DEV_DOWN).replace("'", "''")).replace("__UP__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__FOREIGN__", str(listener.getsockname()[1]))
+                         .replace("__PID__", str(os.getpid())), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@requires_windows_powershell
 def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
     import _winapi
     import uuid

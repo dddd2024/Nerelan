@@ -116,6 +116,40 @@ public static class NerelanOwnedJob {
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool DuplicateHandle(IntPtr sourceProcess,IntPtr sourceHandle,IntPtr targetProcess,out IntPtr targetHandle,uint access,bool inherit,uint options);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder name,ref uint size);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  // IP Helper: AF_INET, TCP_TABLE_OWNER_PID_LISTENER. Never cache a PID
+  // between observations; callers still have to prove job membership.
+  [StructLayout(LayoutKind.Sequential)]
+  struct Listener { public uint state, address, port, remoteAddress, remotePort, pid; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct Table { public uint count; public Listener first; }
+  [DllImport("iphlpapi.dll")]
+  static extern uint GetExtendedTcpTable(IntPtr buffer, ref int size, bool sort, int family, int kind, uint flags);
+  public static int LoopbackPid(int port) {
+    int size=0;
+    int offset=Marshal.OffsetOf(typeof(Table),"first").ToInt32(), stride=Marshal.SizeOf(typeof(Listener));
+    for(int attempt=0;attempt<4;attempt++) {
+      int capacity=size;
+      if(capacity<0 || capacity>16*1024*1024) throw new InvalidOperationException("Invalid listener table size");
+      IntPtr buffer=capacity==0 ? IntPtr.Zero : Marshal.AllocHGlobal(capacity);
+      try {
+        uint error=GetExtendedTcpTable(buffer,ref size,false,2,3,0);
+        if(error==122) continue; // Table grew since sizing.
+        if(error!=0) throw new Win32Exception((int)error);
+        if(capacity<offset) throw new InvalidOperationException("Missing listener table");
+        int count=Marshal.ReadInt32(buffer), owner=0;
+        if(count<0 || count>(capacity-offset)/stride) throw new InvalidOperationException("Short listener table");
+        for(int i=0;i<count;i++) {
+          var row=(Listener)Marshal.PtrToStructure(IntPtr.Add(buffer,offset+i*stride),typeof(Listener));
+          int localPort=(ushort)System.Net.IPAddress.NetworkToHostOrder((short)row.port);
+          if(row.state!=2 || row.address!=0x0100007f || localPort!=port) continue;
+          if(owner!=0 || row.pid==0) throw new InvalidOperationException("Ambiguous listener");
+          owner=checked((int)row.pid);
+        }
+        return owner;
+      } finally { if(buffer!=IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+    }
+    throw new InvalidOperationException("Unstable listener table");
+  }
   static long Birth(IntPtr process) {
     long c,e,k,u; if(!GetProcessTimes(process,out c,out e,out k,out u)) throw new Win32Exception(); return c;
   }

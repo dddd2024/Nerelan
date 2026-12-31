@@ -164,24 +164,23 @@ function Find-Executable([string]$name) {
 }
 
 function Is-PortInUse([int]$port) {
-  try {
-    $tcp = New-Object Net.Sockets.TcpClient
-    $ar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
-    $wait = $ar.AsyncWaitHandle.WaitOne(700, $false)
-    if (-not $wait) {
-      try { $tcp.Close() } catch {}
-      return $false
-    }
-    $tcp.EndConnect($ar) | Out-Null
-    $tcp.Close()
-    return $true
-  } catch {
-    return $false
+  # A closed loopback connection can take 700 ms on Windows. Inspect
+  # listeners instead, including wildcard binds that can occupy this port.
+  foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+    if ($ep.Port -eq $port -and ($ep.Address.Equals([Net.IPAddress]::Loopback) -or
+        $ep.Address.Equals([Net.IPAddress]::Any) -or $ep.Address.Equals([Net.IPAddress]::IPv6Any) -or
+        ($ep.Address.IsIPv4MappedToIPv6 -and $ep.Address.MapToIPv4().Equals([Net.IPAddress]::Loopback)))) { return $true }
   }
+  return $false
 }
 
 function Get-PortProcess([int]$port) {
   try {
+    if (("NerelanOwnedJob" -as [type]) -and [NerelanOwnedJob].GetMethod("LoopbackPid")) {
+      $owner = [NerelanOwnedJob]::LoopbackPid($port)
+      if ($owner) { return $owner }
+      return $null
+    }
     $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction Stop)
     if ($owners.Count -eq 1) { return $owners[0].OwningProcess }
   } catch { return $null }
@@ -742,7 +741,22 @@ $combinedProc = Start-ServiceProcess `
   -cmd $py -serviceArgs @("-m", "reverse_agent.platform_v1.trusted_host") `
   -env $combinedTrustedHostEnv -cwd $repoDir -logDir $runtimeDir
 
-Start-Sleep -Milliseconds 2000
+# Both services are independent until the trusted client attaches.
+# Keep both in the same failure cleanup list and retain all health checks.
+$frontendProc = Start-ServiceProcess `
+  -name "frontend-vite" `
+  -cmd $npm -serviceArgs @("--prefix", "frontend", "run", "dev", "--", "--host", "127.0.0.1", "--port", [string]$FrontendPort, "--strictPort", "--configLoader", "runner") `
+  -env $frontendEnv -cwd $repoDir -logDir $runtimeDir
+
+# Poll for early readiness. Retain the full HTTP retry allowance for
+# slower machines and fail through the owned cleanup path on process exit.
+$bindDeadline = [DateTime]::UtcNow.AddMilliseconds(2000)
+try {
+  while ([DateTime]::UtcNow -lt $bindDeadline -and !$combinedProc.HasExited -and !$frontendProc.HasExited) {
+    if ((Is-PortInUse $ModelControlPort) -and (Is-PortInUse $TaskApiPort)) { break }
+    Start-Sleep -Milliseconds 100
+  }
+} catch { Fail-Closed "Unable to inspect service listeners" }
 
 if (-not $combinedProc.HasExited) {
   $mcHealthy = Wait-ServiceReady -url "$ModelControlUrl/api/model-profiles"
@@ -756,13 +770,6 @@ if (-not $combinedProc.HasExited) {
 } else {
   Fail-Closed "Combined trusted host exited before health check"
 }
-
-$frontendProc = Start-ServiceProcess `
-  -name "frontend-vite" `
-  -cmd $npm -serviceArgs @("--prefix", "frontend", "run", "dev", "--", "--host", "127.0.0.1", "--port", [string]$FrontendPort, "--strictPort", "--configLoader", "runner") `
-  -env $frontendEnv -cwd $repoDir -logDir $runtimeDir
-
-Start-Sleep -Milliseconds 1500
 
 if (-not $frontendProc.HasExited) {
   if (-not (Wait-ServiceReady -url "$FrontendUrl/")) {
