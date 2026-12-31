@@ -125,5 +125,7 @@ it("names plain folders and their real task destination without offering Git his
   expect(filter).toHaveTextContent("材料清单");
   expect(filter).toHaveTextContent(folder.repoDir);
   expect(filter).not.toHaveTextContent(folder.repository);
+  expect(await screen.findByRole("link", { name: "回到首页" })).toHaveAttribute("href", "/");
+  expect(screen.getByText(/没有 Git 版本记录/)).toBeVisible();
   expect(read).not.toHaveBeenCalled();
 });
