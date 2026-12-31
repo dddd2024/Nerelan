@@ -14,6 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import { useRegisteredProjects } from "@/hooks/use-projects";
+import { DailyVersion } from "@/components/daily-version";
 import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { useAccountPool, useGoals, usePlatformStatus } from "@/hooks/use-platform";
 import type { DiskState, PlatformGoal } from "@/lib/platform-client";
@@ -397,6 +398,7 @@ export function Sidebar({
   const menuActive = MENU_ROUTES.some((item) => location.pathname.startsWith(item.to));
   const footer = (
     <>
+      <DailyVersion host={platformQuery.data?.daily} unavailable={platformQuery.isError} collapsed={collapsed} />
       {!collapsed && (platformQuery.data || platformQuery.isError) && host.tone !== "ok" ? (
         <div
           data-testid="sidebar-host-status"

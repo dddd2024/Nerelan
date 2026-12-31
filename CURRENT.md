@@ -6,7 +6,9 @@
 
 ## Windows 日常使用
 
-- [桌面](https://github.com/dddd2024/Nerelan/pull/2246)支持切换文件夹、新建离线工具。单任务点开始即用额度。
+- [日常入口](README.md#windows-日常版)按验收版本启动，切换前备份。
+
+- [桌面](https://github.com/dddd2024/Nerelan/pull/2246)支持切换文件夹或新建离线工具，开始即用额度。
 - 已支持[单次执行](https://github.com/dddd2024/Nerelan/pull/2130)、[中断留稿](https://github.com/dddd2024/Nerelan/pull/2135)、[离线试用](https://github.com/dddd2024/Nerelan/pull/2138)和[原生续做](https://github.com/dddd2024/Nerelan/pull/2143)。单看 `COMPLETED` 不足以验收。
 - [交付、退出及重开](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)和[隔离副本升级回滚](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8094471465)已验证。保留生产入口，待用户亲自试用。
 - [12 月 26 日文稿配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096971597)双方最终各 0/2，Windows 保存问题已由 [#2210](https://github.com/dddd2024/Nerelan/pull/2210) 修复。保留失败，不重发旧任务。
@@ -23,4 +25,4 @@
 
 新需求先测反例再独审。记录返工和等待。旧任务不追加模型尝试，不重开 E1/T2。
 
-[独立演示](frontend/e2e/home.spec.ts)已从首页输入走到计划确认，不接宿主。保留待办：`critical-user-journey.spec.ts` 去除预填、无密钥短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认的重复操作复用。
+[独立演示](frontend/e2e/home.spec.ts)可确认计划，不接宿主。保留待办：`critical-user-journey.spec.ts` 去除预填、无密钥短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认的重复操作复用。

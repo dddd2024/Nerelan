@@ -30,7 +30,8 @@ export function RouteDocumentTitle() {
   const { pathname } = useLocation();
   useEffect(() => {
     const title = getRouteTitle(pathname);
-    document.title = import.meta.env.MODE === "mock" ? `演示模式 · ${title}` : title;
+    const daily = /^[0-9a-f]{40}$/.test(import.meta.env.VITE_NERELAN_DAILY_SHA ?? "");
+    document.title = import.meta.env.MODE === "mock" ? `演示模式 · ${title}` : daily ? "日常版 · " + title : title;
   }, [pathname]);
   return null;
 }
