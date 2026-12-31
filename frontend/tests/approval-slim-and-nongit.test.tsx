@@ -5,6 +5,7 @@ import { renderWithProviders } from "./test-utils";
 import { ApprovalsPage } from "@/routes/approvals";
 import { StartCard } from "@/components/start-card";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
+import * as projects from "@/lib/project-client";
 import * as client from "@/lib/platform-client";
 import { PlatformClientError, type PlatformGoal } from "@/lib/platform-client";
 
@@ -112,4 +113,30 @@ describe("approval slimming and non-git start card", () => {
       expect(screen.getByLabelText("目标协作方式")).toHaveValue("single");
     });
   });
+});
+
+it("lets a desktop user read and edit a single draft without offering activation", async () => {
+  const goal = { ...SAMPLE_GOAL, status: "DRAFT" as const, tasks: [], binding_ref: "codex-auto-test" };
+  vi.spyOn(client, "fetchGoals").mockResolvedValue([goal]);
+  vi.spyOn(client, "fetchGoal").mockResolvedValue(goal);
+  vi.spyOn(projects, "fetchProjectCatalog").mockResolvedValue({ canChooseLocal: true, projects: [
+    { repository: goal.repository, repoDir: "D:/Projects", defaultBranch: "main", mode: "local" },
+  ] });
+  const activation = vi.spyOn(client, "fetchOwnerWindowCard");
+  const user = userEvent.setup();
+  renderWithProviders(<ApprovalsPage />, { initialEntries: ["/approvals?goal=goal-focused"] });
+  expect(await screen.findByText("草稿已保存")).toBeInTheDocument();
+  expect(screen.getByText("尚未执行")).toBeInTheDocument();
+  expect(screen.getAllByText(goal.objective)).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "编辑需求" }));
+  expect(screen.getByLabelText("需求内容")).toHaveValue(goal.objective);
+  const settings = screen.getByText(/助手与项目设置/);
+  expect(settings.closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryByTestId("approval-plan-button")).toBeNull();
+  await user.click(settings);
+  expect(settings.closest("details")).toHaveAttribute("open");
+  expect(screen.getByLabelText("目标执行器")).toHaveValue("codex");
+  await user.click(screen.getByRole("button", { name: "取消编辑" }));
+  expect(screen.getByTestId("approval-plan-button")).toBeInTheDocument();
+  expect(activation).not.toHaveBeenCalled();
 });

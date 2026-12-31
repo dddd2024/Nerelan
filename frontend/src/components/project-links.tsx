@@ -2,6 +2,7 @@ import { ChevronRight, Folder } from "lucide-react";
 import { Link, useLocation } from "react-router";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { localProjects, type RegisteredProject } from "@/lib/project-client";
+import { needsReview } from "@/lib/goal-view";
 import { taskProjectHref } from "@/lib/task-project";
 import { SavedToolRow } from "@/components/saved-tool-row";
 import { cn } from "@/lib/cn";
@@ -17,7 +18,14 @@ export function projectDestination(project: RegisteredProject) {
 
 /** Only group a host-registered local identity. Identical folder names stay distinct. */
 export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject[]) {
-  const projects = localProjects(catalog).filter(project => !project.offlineApp || project.appTitle || goals.some(goal => goal.repository === project.repository));
+  const projects = localProjects(catalog).filter(project => {
+    if (!project.offlineApp) return true;
+    const history = goals.filter(goal => goal.repository === project.repository);
+    // An offline seed with only unstarted requests belongs under recent
+    // goals. Don't offer to run it, or hide an app outside the current page.
+    return history.length === 0 ? Boolean(project.appTitle)
+      : history.some(goal => !needsReview(goal) || goal.local_source || goal.task_links?.length);
+  });
   const ids = new Set(projects.map(project => project.repository));
   const recent = new Map<string, number>();
   for (const goal of goals) {
@@ -25,7 +33,7 @@ export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject
     recent.set(goal.repository, Math.max(updated, recent.get(goal.repository) ?? 0));
   }
   projects.sort((a, b) => (recent.get(b.repository) ?? 0) - (recent.get(a.repository) ?? 0));
-  return { projects, remaining: goals.filter(goal => !ids.has(goal.repository)) };
+  return { projects, remaining: goals.filter(goal => !ids.has(goal.repository) || needsReview(goal)) };
 }
 
 export function ProjectLinks({ projects, compact = false, desktop = false }: {

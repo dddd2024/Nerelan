@@ -21,10 +21,10 @@ import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { UnattendedStatus } from "@/components/unattended-status";
 import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft, useStartGoal } from "@/hooks/use-platform";
-import { GoalStartOperationError } from "@/lib/goal-start-operation";
+import { GoalStartOperationError, type StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
-import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
+import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalLink, goalState, goalTitle, issueRef } from "@/lib/goal-view";
 import { homeResetSignalLine } from "@/lib/home-reset-signal";
 import { PlatformClientError } from "@/lib/platform-client";
 
@@ -219,12 +219,18 @@ export function HomePage() {
     </>
   );
 
+  async function saveForReview(input: StartGoalInput) {
+    const goal = await createDraft.mutateAsync(input);
+    return { id: goal.id, review: true };
+  }
+
   const composer = (
     <section data-testid="goal-composer-section">
       <GoalComposer
         assistantStatus={platform?.desktop_assistants}
         busy={startBusy}
         focusKey={newGoalRequest}
+        onSaveDraft={saveForReview}
         onSubmit={async (input) => {
           const directLaunch = Boolean(platform?.desktop_assistants)
             && !input.teamMode
@@ -233,12 +239,11 @@ export function HomePage() {
             const goal = await startDirectGoal.mutateAsync(input);
             return { id: goal.id, review: false };
           }
-          const goal = await createDraft.mutateAsync(input);
-          return { id: goal.id, review: true };
+          return saveForReview(input);
         }}
         onSaved={(goal) => {
-          setSelectedId(goal.id);
           if (goal.review) navigate(`/approvals?goal=${encodeURIComponent(goal.id)}`);
+          else setSelectedId(goal.id);
         }}
         renderSubmissionError={(error) => {
           const failedGoalId = error instanceof GoalStartOperationError ? error.goalId : "";
@@ -304,7 +309,7 @@ export function HomePage() {
                   type="button"
                   key={goal.id}
                   data-testid={`recent-goal-${goal.id}`}
-                  onClick={() => setSelectedId(goal.id)}
+                  onClick={() => navigate(goalLink(goal))}
                   className="flex min-h-14 w-full items-center gap-3 rounded-md px-2.5 py-2.5 text-left transition-colors hover:bg-ra-tertiary focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
                 >
                   <span aria-hidden="true" className={cn("h-2 w-2 shrink-0 rounded-full", GOAL_TONE_DOT[state.tone])} />

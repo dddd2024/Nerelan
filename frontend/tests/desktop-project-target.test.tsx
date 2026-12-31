@@ -224,3 +224,30 @@ it("allows a normal cancellation and clears a failed choice after a confirmed re
   await user.click(start());
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: other.repository }));
 });
+
+it("keeps Ctrl+S distinct from Enter, including a pending save and a lost receipt", async () => {
+  host();
+  const user = userEvent.setup();
+  const launch = vi.fn();
+  let fail!: (e: Error) => void;
+  const pending = new Promise<never>((_, reject) => { fail = reject; });
+  const save = vi.fn().mockImplementationOnce(() => pending).mockResolvedValue({ id: "g1", review: true });
+  renderWithProviders(<GoalComposer busy={false} assistantStatus={status} onSubmit={launch} onSaveDraft={save}
+    renderSubmissionError={error => <div role="alert">{error.message}</div>} />);
+  await user.selectOptions(await screen.findByRole("combobox", { name: "切换已有项目" }), folder.repository);
+  await user.type(objective(), "对照清单");
+  await user.keyboard("{Control>}s{/Control}{Enter}{Control>}s{/Control}");
+  expect(save).toHaveBeenCalledOnce();
+  expect(launch).not.toHaveBeenCalled();
+  await act(async () => fail(new Error("没有回执")));
+  expect(await screen.findByRole("alert")).toHaveTextContent("没有回执");
+  expect(objective()).toHaveValue("对照清单");
+  await user.click(screen.getByRole("button", { name: "存草稿" }));
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1][0]).toEqual(save.mock.calls[0][0]);
+  expect(save.mock.calls[1][0]).toMatchObject({ repository: folder.repository, objective: "对照清单" });
+  expect(launch).not.toHaveBeenCalled();
+  await user.type(objective(), "新请求{Enter}");
+  expect(launch).toHaveBeenCalledOnce();
+  expect(launch.mock.calls[0][0].operationId).not.toBe(save.mock.calls[0][0].operationId);
+});
