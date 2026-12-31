@@ -7,7 +7,7 @@ import { useBindings, useExecutors } from "@/hooks/use-model-access";
 import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
 import { isPlanOnlyFixture, type DesktopAssistantStatus } from "@/lib/platform-client";
 import { listUsableExecutors, type UsableExecutorId } from "@/lib/usable-executors";
-import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
+import { useChooseLocalProject, useFolderConfirmation, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import {
@@ -266,6 +266,7 @@ export function GoalComposer({
   const executorsQuery = useExecutors();
   const projectsQuery = useRegisteredProjects();
   const picker = useChooseLocalProject();
+  const folder = useFolderConfirmation();
   const assistant = useAssistantChoice();
   const usableExecutors = useMemo(
     () => listUsableExecutors(assistantStatus, executorsQuery.data),
@@ -315,7 +316,7 @@ export function GoalComposer({
   const replaceDraft = useCallback((next: GoalComposerDraft, persist = true) => {
     draftRef.current = next;
     setDraft(next);
-    if (persist) persistDraft(next);
+    return !persist || persistDraft(next);
   }, []);
 
   const clearSavedDraft = useCallback((operationId: string) => {
@@ -405,7 +406,8 @@ export function GoalComposer({
       replaceDraft(next, false);
       setChoiceStorageError(false);
     } else {
-      replaceDraft(next);
+      const saved = replaceDraft(next);
+      if (patch.repository !== undefined) return saved;
     }
     return true;
   }
@@ -426,7 +428,7 @@ export function GoalComposer({
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
   const newTool = draft.newTool === true;
-  const folderError = !newTool && picker.isError;
+  const folderError = !newTool && folder.pending && !picker.isPending;
   const canCreate = showAssistants && projectsQuery.canChooseLocal;
   const needsAssistant = newTool
     ? !canCreate || !draft.desktopChoice || draft.teamMode || isOpenCode
@@ -477,12 +479,21 @@ export function GoalComposer({
           ? "仓库需要写成 owner/name 的形式。"
           : null;
 
+  function selectFolder(repository: string) {
+    // Do not release the marker if a reload would still restore the old target.
+    const saved = editDraft({ repository });
+    folder.record(!saved);
+  }
+
   function pickProject() {
     if (busy || selecting || pickingRef.current) return;
+    const retry = folder.pending;
+    if (!folder.record(true)) return;
     pickingRef.current = true;
     picker.mutate(undefined, {
       onSuccess: (project) => {
-        if (project) editDraft({ repository: project.repository });
+        if (project) selectFolder(project.repository);
+        else if (!retry) folder.record(false);
       },
       onSettled: () => { pickingRef.current = false; },
     });
@@ -583,7 +594,7 @@ export function GoalComposer({
       className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
       onSubmit={async (event) => {
         event.preventDefault();
-        if (!ready || draftRef.current.unconfirmedDesktopChoice) return;
+        if (!ready || pickingRef.current || draftRef.current.unconfirmedDesktopChoice) return;
         const submitted: StartGoalInput = {
           objective: draftRef.current.objective.trim(),
           repository: draftRef.current.repository.trim(),
@@ -879,10 +890,12 @@ export function GoalComposer({
           </details>
         </div>
       )}
-      {folderError && picker.error ? (
+      {folderError ? (
         <p role="alert" className="px-3 pb-2 text-sm text-ra-status-warning">
-          {picker.error.message}
-          <button type="button" className="ml-2 underline" onClick={() => picker.reset()}>仍用原项目</button>
+          {folder.storageError ? "无法保存文件夹选择，请检查浏览器存储设置。"
+            : picker.error?.message ?? "上次选择未确认，请重新选择文件夹或确认仍用原项目。"}
+          <button type="button" className="ml-2 underline" disabled={busy || selecting}
+            onClick={() => { picker.reset(); folder.record(false); }}>仍用原项目</button>
         </p>
       ) : null}
       {planOnly && (
@@ -936,7 +949,7 @@ export function GoalComposer({
           offline={newTool} canCreate={canCreate} disabled={busy || selecting}
           picking={picker.isPending} onPick={pickProject}
           onMode={next => { picker.reset(); editDraft({ newTool: next }); }}
-          onSelect={repository => { picker.reset(); editDraft({ repository }); }} />
+          onSelect={repository => { picker.reset(); selectFolder(repository); }} />
       </div>
     )}
     {form}

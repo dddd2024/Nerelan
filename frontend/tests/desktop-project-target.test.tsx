@@ -10,13 +10,16 @@ const other = { ...folder, repository: "local/report-2", repo_dir: "D:/second/re
 const app = { ...folder, repository: "local/nerelan-app-test", validation_profile: "offline_html" };
 const reply = (project: typeof folder | typeof app = app) => Response.json({ project, validation_label: "离线网页" });
 const posts: { path: string; body: unknown }[] = [];
-function host(create: () => Response | Promise<Response> = reply) {
+function host(
+  create: () => Response | Promise<Response> = reply,
+  choose: () => Response | Promise<Response> = () => Response.json({ error: "project_picker_timeout" }, { status: 409 }),
+) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
     if (init?.method === "POST") {
       posts.push({ path, body: JSON.parse(String(init.body)) });
       if (path === "/api/projects/create-app") return create();
-      if (path === "/api/projects/choose-local") return Response.json({ error: "project_picker_timeout" }, { status: 409 });
+      if (path === "/api/projects/choose-local") return choose();
       throw new Error("unexpected write");
     }
     if (path === "/api/projects") return Response.json({ projects: [folder, other, app], can_choose_local: true });
@@ -155,4 +158,69 @@ it("does not dispatch a restored offline draft while the desktop assistant is un
   await user.type(objective(), "{Enter}");
   expect(posts).toEqual([]);
   expect(submit).not.toHaveBeenCalled();
+});
+
+it.each(["remount", "switch modes", "cancel retry", "leave pending"])(
+  "guards the previous folder until acknowledged after %s", async transition => {
+    let finish!: (reply: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const cancelled = () => Response.json({ project: null });
+    const choose = vi.fn().mockImplementationOnce(() => transition === "leave pending"
+      ? pending : Response.json({ error: "project_picker_timeout" }, { status: 409 })).mockImplementation(cancelled);
+    host(reply, choose);
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    const first = renderWithProviders(draft(submit));
+    await user.selectOptions(await screen.findByLabelText("切换已有项目"), folder.repository);
+    await user.type(objective(), "这份需求写给新文件夹");
+    await user.click(screen.getByRole("button", { name: "选择本地项目" }));
+    if (transition !== "leave pending") await screen.findByRole("alert");
+    if (transition === "switch modes") {
+      await user.click(await createTool());
+      await user.click(screen.getByRole("button", { name: "修改已有项目" }));
+    } else if (transition === "cancel retry") {
+      await user.click(screen.getByRole("button", { name: "选择本地项目" }));
+      await waitFor(() => expect(choose).toHaveBeenCalledTimes(2));
+    } else {
+      first.unmount();
+      renderWithProviders(draft(submit));
+      await screen.findByLabelText("切换已有项目");
+      if (transition === "leave pending") {
+        await user.type(objective(), "{Enter}");
+        expect(submit).not.toHaveBeenCalled();
+        expect(start()).toBeDisabled();
+        await act(async () => finish(reply(other)));
+      }
+    }
+    await user.type(objective(), "{Enter}");
+    expect(submit).not.toHaveBeenCalled();
+    expect(start()).toBeDisabled();
+    expect(objective()).toHaveValue("这份需求写给新文件夹");
+    await user.click(screen.getByRole("button", { name: "仍用原项目" }));
+    await user.click(start());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: folder.repository }));
+  },
+);
+
+it("allows a normal cancellation and clears a failed choice after a confirmed replacement", async () => {
+  const choose = vi.fn().mockImplementationOnce(() => Response.json({ project: null }))
+    .mockImplementationOnce(() => Response.json({ error: "project_picker_timeout" }, { status: 409 }))
+    .mockImplementationOnce(() => reply(other));
+  host(reply, choose);
+  const user = userEvent.setup();
+  const submit = vi.fn();
+  const first = renderWithProviders(draft(submit));
+  await user.type(objective(), "确认目标后保留文字");
+  const openFolder = await screen.findByRole("button", { name: "选择本地项目" });
+  await user.click(openFolder);
+  await waitFor(() => expect(start()).toBeEnabled());
+  await user.click(openFolder);
+  await screen.findByRole("alert");
+  await user.click(openFolder);
+  await waitFor(() => expect(openFolder).toHaveTextContent(other.repo_dir));
+  first.unmount();
+  renderWithProviders(draft(submit));
+  await screen.findByLabelText("切换已有项目");
+  await user.click(start());
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: other.repository }));
 });
