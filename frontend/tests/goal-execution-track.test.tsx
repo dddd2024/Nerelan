@@ -492,3 +492,17 @@ describe("one-shot actual execution choreography", () => {
   });
 
 });
+
+
+it("does not mark a finished historical view stale solely because live polling stopped", () => {
+  const complete = makeStep("A", makeAttempt("task", { status: "READY_FOR_REVIEW", live: null }));
+  const view = (success: boolean, step = complete) => <GoalExecutionTrack steps={[step]} roles={roles}
+    hasTimeline observationFresh={success} observedAt={now - 60_000} now={now} />;
+  const { rerender } = renderWithProviders(view(true));
+  expect(screen.getByText("已结束的步骤记录")).toBeVisible();
+  expect(screen.getByTestId("execution-step-A")).toHaveAttribute("data-live", "false");
+  rerender(view(false));
+  expect(screen.getByText(/暂未确认最新状态/)).toBeVisible();
+  rerender(view(true, makeStep("A", makeAttempt("task"))));
+  expect(screen.getByText(/暂未确认最新状态/)).toBeVisible();
+});
