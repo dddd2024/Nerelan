@@ -1689,6 +1689,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     frontend_task["blocker"] = task.failure_classification
                 if not recovery and frontend_task["nextAction"] == "Check assistant":
                     frontend_task["nextAction"] = "Investigate failure classification"
+        # Only a saved task needs an owner lookup on list reads. The
+        # lightweight list must not include manifests, file paths or trial inputs.
+        if (task.status == "READY_FOR_REVIEW" and publication is None
+                and any(e.get("category") == "LocalDelivery" for e in task.evidence_refs)):
+            from .local_versions import recorded_goal_save
+            if list_view:
+                goal, _ = self._task_owner(task.id)
+            if (goal and goal.status == "COMPLETED" and goal.repository == task.repository
+                    and goal.orchestration_mode == "single" and goal.executor_kind == task.executor_kind
+                    and len(goal.tasks) == 1):
+                saved = recorded_goal_save(task, goal.id)
+                if saved:
+                    frontend_task["savedCommit"] = saved["commit_sha"]
         return {
             **linked,
             "id": task.id,

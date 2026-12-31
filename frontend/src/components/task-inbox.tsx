@@ -69,6 +69,11 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
     );
   }
 
+  // Local delivery is independent of the original execution state. Keep
+  // the incoming order for history even when saves interleave with failures.
+  const all = tasks;
+  if (tasks.some(task => task.savedCommit)) tasks = tasks.filter(task => !task.savedCommit);
+
   // A queued task waits for a window to dispatch it, not for the Owner: it gets
   // its own folded group, so 需要你处理 lists only what the Owner can act on.
   const queuedOnly = (t: Task) => t.state === "WAITING_FOR_OWNER" && !t.blocker;
@@ -83,6 +88,12 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
       t.state !== "READY_FOR_HUMAN" &&
       t.state !== "RUNNING",
   );
+
+  if (all !== tasks) {
+    const history = new Set(recent);
+    recent.length = 0;
+    for (const task of all) if (task.savedCommit || history.has(task)) recent.push(task);
+  }
 
   return (
     <div data-testid="task-inbox" className="space-y-6">

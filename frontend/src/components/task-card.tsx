@@ -46,14 +46,16 @@ export function TaskCard({ task }: TaskCardProps) {
   const risk = riskTierStyle(task.riskTier);
   // A finished run still needs a decision in the inbox. Use a hollow
   // marker here so "waiting for review" does not look like approval.
-  const marker = task.state === "READY_FOR_HUMAN"
+  const marker = !task.savedCommit && task.state === "READY_FOR_HUMAN"
     ? "border-[1.5px] border-ra-status-warning"
     : state.dot;
   // Same product copy as the detail header; the raw code stays in the
   // tooltip and in the detail page's diagnostics disclosure.
   const blocker = task.blocker || task.failureClassification;
   const rawNote = blocker || task.nextAction;
-  const note = blocker ? taskBlockerCopy(blocker) : task.nextAction ? taskActionCopy(task.nextAction) : undefined;
+  const note = blocker ? taskBlockerCopy(blocker)
+    : task.savedCommit ? "本机保存版 · " + task.savedCommit.slice(0, 8)
+    : task.nextAction ? taskActionCopy(task.nextAction) : undefined;
 
   // Use the space left by the sidebar, not the viewport: at tablet widths
   // a desktop shell can still have a phone-sized task list.
@@ -84,12 +86,12 @@ export function TaskCard({ task }: TaskCardProps) {
           className="col-start-2 row-start-1 flex items-center justify-end gap-1.5 text-ra-text-secondary @min-[50rem]:justify-start"
         >
           <span className={cn("size-1.5 shrink-0 rounded-full", marker)} aria-hidden="true" />
-          {state.label}
+          {task.savedCommit ? "已保存" : state.label}
         </span>
         {note ? (
           <p
             className="col-span-2 line-clamp-2 text-[14px] leading-5 text-ra-text-secondary [overflow-wrap:anywhere] @min-[50rem]:col-span-1 @min-[50rem]:row-start-2"
-            title={rawNote}
+            title={blocker ? rawNote : task.savedCommit || rawNote}
           >
             {note}
           </p>

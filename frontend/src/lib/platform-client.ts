@@ -148,7 +148,14 @@ export interface PlatformGoal {
   task_links?: PlatformGoalTaskLink[];
 }
 
+/** A receipt from the local save. Opening still verifies the Git version. */
+export interface RecordedLocalSave {
+  commit_sha: string;
+  trials?: { passed: number; untested: number };
+}
+
 export interface PlatformGoalTaskLink {
+  local_save?: RecordedLocalSave;
   desktop_stop?: "available" | "stopping";
   task_id: string;
   plan_task_id: string;
@@ -213,6 +220,7 @@ export interface PlatformRetryOptions {
 }
 
 export interface PlatformTimelineStep {
+  local_save?: RecordedLocalSave;
   plan_task_id: string;
   title: string;
   status: string;

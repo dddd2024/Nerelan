@@ -237,3 +237,20 @@ it.each(["before return", "after return"] as const)(
     }
   },
 );
+
+it("previews the selected older checked web tool and never falls back to the current version", async () => {
+  const user = userEvent.setup();
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (init?.method !== "POST") return response({ ...catalog, original: null, current: { ...newest, can_try: true } });
+    calls.push(path);
+    return response({ task_id: newest.task_id, commit_sha: newest.commit_sha, opened: true });
+  }));
+  renderWithProviders(<ProjectVersions project={{ ...project, offlineApp: true }} desktop />);
+  const previous = within(await screen.findByRole("region", { name: "旧版本" }));
+  expect(previous.getByText("bbbbbbbb")).toHaveAttribute("title", older.commit_sha);
+  await user.dblClick(previous.getByRole("button", { name: "打开这版试用" }));
+  expect(await previous.findByRole("alert")).toBeInTheDocument();
+  expect(calls).toEqual(["/api/tasks/old-task/preview-local"]);
+});

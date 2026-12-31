@@ -26,7 +26,7 @@ import { Link } from "react-router";
 import type { PlatformGoal, PlatformGoalTimeline, PlatformRetryOptions, PlatformTimelineStep } from "@/lib/platform-client";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { goalThread, type AttemptFiles, type AttemptHeader, type AttemptStop, type ToolArgs } from "@/lib/goal-thread";
-import { stepTitle } from "@/lib/goal-view";
+import { saveChecks, stepTitle } from "@/lib/goal-view";
 import { formatRelativeTime } from "@/lib/format";
 import { functionalStatusLabel, normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { publicationText, statusFor } from "@/components/goal-progress";
@@ -324,7 +324,8 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
                 const facts = [
                   state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : "",
                   // A finished step without proof must say so; an unfinished one has nothing to report yet.
-                  proof.status === "VERIFIED" || proof.status === "FAILED" || proof.status === "FIXTURE_VERIFIED"
+                  step.local_save ? saveChecks(step.local_save)
+                    : proof.status === "VERIFIED" || proof.status === "FAILED" || proof.status === "FIXTURE_VERIFIED"
                     || state === "review-ready" || state === "fixture-review-ready" ? functionalStatusLabel(proof.status) : "",
                   step.publication || step.publication_blocked ? publicationText(step.publication, step.publication_blocked) : "",
                 ].filter(Boolean);

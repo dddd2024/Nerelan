@@ -5,7 +5,7 @@
  * Every list, header and sidebar uses these, so a goal never says "正在执行"
  * in one place and "已停下" in another.
  */
-import type { PlatformGoal, PlatformTaskActivity } from "@/lib/platform-client";
+import type { PlatformGoal, PlatformTaskActivity, RecordedLocalSave } from "@/lib/platform-client";
 import { displayTitle, leadingBracket } from "@/lib/display-title";
 import { failureText } from "@/lib/run-explain";
 
@@ -101,6 +101,27 @@ const BEFORE_RUN: Record<string, [string, string]> = {
   APPROVED: ["待开始", "已确认计划，等待开始运行"],
 };
 
+/** A recorded save belongs to one completed task. It never approves a PR or a different attempt. */
+export function savedGoal(goal: Pick<PlatformGoal, "status" | "task_links">) {
+  const links = goal.task_links;
+  if (goal.status !== "COMPLETED" || links?.length !== 1) return;
+  const [link] = links;
+  const save = link.local_save;
+  if (link.status !== "READY_FOR_REVIEW" || link.publication || !save || !link.task_id
+      || link.functional_validation?.status === "FAILED"
+      || typeof save.commit_sha !== "string" || !/^[a-f0-9]{40}$/.test(save.commit_sha) || /^0+$/.test(save.commit_sha)) return;
+  const rows = save.trials;
+  if (rows !== undefined && (!rows || !Number.isSafeInteger(rows.passed) || rows.passed < 1
+      || !Number.isSafeInteger(rows.untested) || rows.untested < 0 || rows.passed + rows.untested > 20)) return;
+  return { ...save, taskId: link.task_id };
+}
+
+export function saveChecks(save: RecordedLocalSave) {
+  const rows = save.trials;
+  if (!rows) return "保存前的项目检查已通过，请试用后确认功能";
+  return "自动试用通过 " + rows.passed + " 项" + (rows.untested ? " · " + rows.untested + " 项未测" : "") + " · 请亲自确认体验";
+}
+
 export function needsReview(goal: Pick<PlatformGoal, "status">) {
   return Object.hasOwn(BEFORE_RUN, goal.status);
 }
@@ -139,6 +160,9 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
   }
   const live = links.filter((link) => link.status !== "CANCELLED");
   if (live.length > 0 && live.every((link) => READY.has(link.status))) {
+    const saved = savedGoal(goal);
+    if (saved) return { key: "done", group: "ended", label: "已保存", tone: "done",
+      detail: saved.commit_sha.slice(0, 8) + " · " + saveChecks(saved) };
     // Only a completed publication with a PR number is an opened PR (as `publicationText` reads it).
     const published = live.some((link) => link.publication?.status === "COMPLETE" && (link.publication.pr_number ?? 0) > 0);
     return {

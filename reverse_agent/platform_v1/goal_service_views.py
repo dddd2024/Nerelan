@@ -216,7 +216,15 @@ class GoalViewsMixin:
                           if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
         from .local_drafts import desktop_stop_state
         stop = desktop_stop_state(self.store, task) if task.status == "RUNNING" else ""
+        local_save = None
+        if (matches and goal.status == "COMPLETED" and task.status == "READY_FOR_REVIEW"
+                and goal.orchestration_mode == "single" and len(goal.tasks) == 1
+                and link["goal_revision"] == goal.revision and publication is None
+                and proof.get("status") != "FAILED"):
+            from .local_versions import recorded_goal_save
+            local_save = recorded_goal_save(task, goal.id)
         return {
+            **({"local_save": local_save} if local_save else {}),
             **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
             **({"desktop_stop": stop} if stop else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,

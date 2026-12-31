@@ -244,7 +244,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     activeWindow && !platformStatus.isError && !localProject;
 
   const awaitingReview = !stop && ["READY_FOR_HUMAN", "READY_FOR_REVIEW"].includes(displayTask.state);
-  const stateDotColor = awaitingReview ? "bg-ra-status-warning" : state.dot;
+  const savedVersion = awaitingReview && saved && !displayTask.draftPr && saved.goalId === displayTask.goalId
+    && displayTask.savedCommit === saved.commitSha && displayTask.testStatus !== "FAIL"
+    ? saved.commitSha : undefined;
+  const stateDotColor = savedVersion ? "bg-ra-status-success" : awaitingReview ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);
   const checkAssistant = displayTask.hasLocalDraft || nextAction === "Check assistant";
   const goalHref = displayTask.goalId
@@ -296,7 +299,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-5 flex flex-col gap-3 border-b border-ra-border pb-4"
     >
-        {isTerminalTask && (
+        {isTerminalTask && !savedVersion && (
           <SettlementCard
             testId="task-settlement-card"
             tone={awaitingReview ? "warn" : taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
@@ -443,7 +446,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="group relative flex-shrink-0">
+          <div className="group relative flex-shrink-0" hidden={Boolean(savedVersion)}>
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
               aria-label={state.label}
@@ -475,9 +478,15 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {savedVersion ? (
+            <Badge className="border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success" dot={stateDotColor}>
+              <span title={savedVersion}>本机已保存 · {savedVersion.slice(0, 8)}</span>
+            </Badge>
+          ) :
           <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
             <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
           </Badge>
+          }
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
           </Badge>

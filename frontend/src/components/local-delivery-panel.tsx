@@ -97,7 +97,7 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
 
 export function VersionActions({ receipt, view = "detail", canTry = true, offline = false }: {
   receipt: VersionRef;
-  view?: "detail" | "current" | "older" | "original";
+  view?: "detail" | "current" | "older" | "original" | "goal";
   canTry?: boolean;
   offline?: boolean;
 }) {
@@ -111,12 +111,16 @@ export function VersionActions({ receipt, view = "detail", canTry = true, offlin
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {canTry && (view === "current" || view === "detail") && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
-          disabled={save.isPending || preview.isPending} onClick={() => offline ? preview.mutate() : save.mutate("try")}>
-          {preview.isPending ? "正在打开…" : "打开试用"}</button>}
-        {view !== "original" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
+        {canTry && (view === "current" || view === "detail" || ((view === "goal" || view === "older") && offline)) && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
+          disabled={save.isPending || preview.isPending} onClick={event => {
+            if (event.detail > 1) return;
+            if (offline) preview.mutate();
+            else save.mutate("try");
+          }}>
+          {preview.isPending ? "正在打开…" : view === "goal" || view === "older" ? "打开这版试用" : "打开试用"}</button>}
+        {view !== "original" && view !== "goal" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
           onClick={() => setEditing(!editing)}>{editing ? "收起" : view === "older" ? "从这版继续改" : "在这个版本上继续改"}</button>}
-        {(["saved", "original"] as const).filter(version =>
+        {view !== "goal" && (["saved", "original"] as const).filter(version =>
           view === "detail" ? version === "saved" || !receipt.firstVersion : (view === "original" ? version === "original" : version === "saved")).map(version => (
           <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
             className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
@@ -125,8 +129,8 @@ export function VersionActions({ receipt, view = "detail", canTry = true, offlin
           </button>
         ))}
       </div>
-      {preview.isError && <p role="alert" className="text-sm text-ra-status-error">打开失败，请重新打开桌面程序，或取出新版后查看。</p>}
-      {preview.isSuccess && <p role="status" className="text-sm">已在独立的离线窗口打开。试用后回到这里继续修改。</p>}
+      {preview.isError && <p role="alert" className="text-sm text-ra-status-error">{view === "goal" ? "未能确认打开结果，请先查看试用窗口或版本详情。" : "打开失败，请重新打开桌面程序，或取出新版后查看。"}</p>}
+      {preview.isSuccess && <p role="status" className="text-sm">{view === "goal" ? "已在离线窗口打开本次保存版。" : "已在独立的离线窗口打开。试用后回到这里继续修改。"}</p>}
       {save.isError ? <p role="alert" className="text-sm text-ra-status-error">{save.error.message}</p> : (
         <div role="status" className="break-all leading-5 text-ra-text-secondary">
           {save.isPending ? (save.variables === "try" ? "请在电脑上确认是否运行这个项目。" : "请在系统窗口选择位置，等待复制完成。")
