@@ -120,7 +120,7 @@ it("names plain folders and their real task destination without offering Git his
   vi.spyOn(projectClient, "fetchProjectCatalog").mockResolvedValue({ canChooseLocal: true, projects: [folder] });
   const read = vi.spyOn(projectClient, "fetchProjectVersions");
   renderWithProviders(<TasksPage />, { initialEntries: ["/tasks?repository=" + encodeURIComponent(folder.repository)] });
-  expect(await screen.findByText(/普通文件夹/)).toBeVisible();
+  expect(await screen.findByText("普通文件夹 · 任务记录")).toBeVisible();
   const filter = screen.getByTestId("tasks-repository-filter");
   expect(filter).toHaveTextContent("材料清单");
   expect(filter).toHaveTextContent(folder.repoDir);
