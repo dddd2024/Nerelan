@@ -33,7 +33,7 @@ import { usePublishTask } from "@/hooks/use-task";
 import { taskDiskHoldLine } from "@/lib/disk-status";
 import { cn } from "@/lib/cn";
 import { displayObjective, displayTitle } from "@/lib/display-title";
-import { taskActionCopy, taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
+import { waitingForDispatch, taskActionCopy, taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
 import { runtimeTitle } from "@/lib/runtime-labels";
 import { taskProjectHref, taskProjectName } from "@/lib/task-project";
 import {
@@ -214,12 +214,13 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   }
 
   const stop = rawStop(displayTask);
-  const diskWait = displayTask.backendStatus === "QUEUED" && !displayTask.blocker && !displayTask.savedCommit
+  const queued = waitingForDispatch(displayTask);
+  const diskWait = queued
     && platformStatus.isSuccess && !platformStatus.isPaused
     ? taskDiskHoldLine(platformStatus.data.coordinator?.disk, [displayTask.id]) : "";
   const state = stop
     ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
-    : runStateStyle(displayTask.state);
+    : { ...runStateStyle(displayTask.state), ...(queued && { label: "排队中" }) };
   const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
@@ -354,7 +355,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             </p>
           </details>
         ) : null}
-      {!(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
+      {!diskWait && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
         className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs"
         data-testid="task-level-one-meta"
       >
@@ -419,7 +420,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </details>
 
       {displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
-        && trialSummary) && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
+        && trialSummary) && !((checkAssistant || queued) && displayTask.functionalValidation.status === "UNVERIFIED")
         && (stale ? <details className="text-sm">
           <summary className="cursor-pointer">旧版本测试</summary>
           {validation}
@@ -483,7 +484,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           {!savedVersion &&
             <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)}>
               <span role="img" aria-label={state.label} className={cn("h-1.5 w-1.5 rounded-full", stateDotColor)} />
-              <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
+              <span title={queued ? state.label : stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
             </Badge>}
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}

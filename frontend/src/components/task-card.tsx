@@ -5,7 +5,7 @@ import { cn } from "@/lib/cn";
 import { displayTitle } from "@/lib/display-title";
 import { taskTitle } from "@/lib/goal-view";
 import { taskProjectName } from "@/lib/task-project";
-import { taskActionCopy, taskBlockerCopy } from "@/lib/task-status-copy";
+import { waitingForDispatch, taskActionCopy, taskBlockerCopy } from "@/lib/task-status-copy";
 import { runtimeTitle } from "@/lib/runtime-labels";
 import {
   formatRelativeTime,
@@ -43,6 +43,7 @@ interface TaskCardProps {
  */
 export function TaskCard({ task }: TaskCardProps) {
   const state = runStateStyle(task.state);
+  const queued = waitingForDispatch(task);
   const risk = riskTierStyle(task.riskTier);
   // A finished run still needs a decision in the inbox. Use a hollow
   // marker here so "waiting for review" does not look like approval.
@@ -82,11 +83,11 @@ export function TaskCard({ task }: TaskCardProps) {
           {taskTitle(task.title)}
         </span>
         <span
-          title={runtimeTitle(task.state)}
+          title={queued ? "排队中" : runtimeTitle(task.state)}
           className="col-start-2 row-start-1 flex items-center justify-end gap-1.5 text-ra-text-secondary @min-[50rem]:justify-start"
         >
           <span className={cn("size-1.5 shrink-0 rounded-full", marker)} aria-hidden="true" />
-          {task.savedCommit ? "已保存" : state.label}
+          {task.savedCommit ? "已保存" : queued ? "排队中" : state.label}
         </span>
         {note ? (
           <p

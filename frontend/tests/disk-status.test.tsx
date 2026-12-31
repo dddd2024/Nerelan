@@ -106,6 +106,8 @@ it("shows one confirmed hold on a direct task URL", async () => {
       { initialEntries: ["/tasks/a"] });
     expect(await screen.findByTestId("disk-status")).toHaveTextContent(diskHoldLine(held));
     expect(screen.getAllByText(/磁盘空间不足/)).toHaveLength(1);
+    expect(screen.getByTestId("task-detail-header")).toHaveTextContent("排队中");
+    expect(screen.getByTestId("task-detail-header")).not.toHaveTextContent("等待 Owner");
   } finally {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
