@@ -2,11 +2,30 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import tkinter as tk
-from tkinter import messagebox, ttk
+
+
+def version_choices(accepted, selected):
+    """Keep the latest and the selection in view, without reordering the catalog."""
+    latest = accepted[-1]
+    position = accepted.index(selected)
+    rows = []
+    for index in reversed(range(len(accepted))):
+        sha = accepted[index]
+        role = "最新已验收" if sha == latest else "历史版本"
+        label = "打开日常版" if sha == selected else (
+            "使用最新已验收版" if sha == latest else "回滚并打开" if index < position else "切换并打开")
+        if sha == selected:
+            role += "      · 已选"
+        rows.append((sha, role, label))
+    if latest != selected:
+        rows.insert(1, rows.pop(len(accepted) - 1 - position))
+    return rows
 
 
 def show(daily, manage, action, refused):
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
     root = tk.Tk()
     root.withdraw()
     root.title("Nerelan 日常版" + (" · 版本管理" if manage else ""))
@@ -57,29 +76,39 @@ def show(daily, manage, action, refused):
             root.protocol("WM_DELETE_WINDOW", root.destroy)
             bar.pack_forget()
             choices.pack(fill="x", pady=(12, 0))
-            current = tk.StringVar(value=selected)
-            box = tk.Listbox(choices, height=4, width=44, font=("Microsoft YaHei UI", 10), bg="white", fg="#302c25",
+            versions = version_choices(status["accepted"], selected)
+            history = tk.Frame(choices, bg="#faf9f5")
+            history.pack(fill="x", pady=(0, 8))
+            rows = min(len(versions), 6)
+            box = tk.Listbox(history, height=rows, width=44, font=("Microsoft YaHei UI", 10), bg="white", fg="#302c25",
                              selectbackground="#875010", selectforeground="white", bd=0,
                              highlightthickness=1, exportselection=False)
-            box.pack(fill="x", pady=(0, 8))
-            versions = list(reversed(status["accepted"]))
-            for index, sha in enumerate(versions):
-                label = "最新已验收" if sha == latest else "历史版本"
-                box.insert("end", f"  {sha[:12]}      {label}" + ("      · 已选" if sha == selected else ""))
+            if len(versions) > rows:
+                scroll = ttk.Scrollbar(history, orient="vertical", command=box.yview, takefocus=False)
+                scroll.pack(side="right", fill="y")
+                box.configure(yscrollcommand=scroll.set)
+            box.pack(side="left", fill="x", expand=True)
+            for index, (sha, role, _) in enumerate(versions):
+                box.insert("end", f"  {sha[:12]}      {role}")
                 if sha == selected:
                     box.select_set(index)
-                    box.see(index)
+                    box.activate(index)
 
             def refresh(_=None):
-                if not box.curselection():
+                selection = box.curselection()
+                if not selection:
+                    confirm.configure(state="disabled")
                     return
-                current.set(versions[box.curselection()[0]])
-                label = "打开日常版" if current.get() == selected else (
-                    "使用最新已验收版" if current.get() == latest else "回滚并打开")
-                confirm.configure(text=label)
+                index = selection[0]
+                target, _, label = versions[index]
+                box.see(index)
+                confirm.configure(text=f"{label}  ·  {target[:8]}", state="normal")
 
             def apply():
-                target = current.get()
+                selection = box.curselection()
+                if not selection:
+                    return
+                target = versions[selection[0]][0]
                 if target == selected:
                     run()
                 elif messagebox.askokcancel("切换日常版",
@@ -92,7 +121,10 @@ def show(daily, manage, action, refused):
                                 font=("Microsoft YaHei UI", 10, "bold"))
             confirm.pack(anchor="e", pady=(14, 0))
             box.bind("<<ListboxSelect>>", refresh)
+            # Before Tk lays out the rows, see() can scroll the newest one away.
+            choices.update_idletasks()
             refresh()
+            box.yview_moveto(0)
 
         def await_result(future, then):
             if not future.done():

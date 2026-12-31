@@ -819,6 +819,7 @@ export function GoalComposer({
           data-testid="goal-composer-execution-summary"
           className={cn(
             "flex-1 text-xs text-ra-text-tertiary",
+            saveDraft && "empty:hidden",
             !compact && !projectsQuery.canChooseLocal
               ? "min-w-fit whitespace-nowrap"
               : "min-w-0 truncate",
@@ -829,45 +830,48 @@ export function GoalComposer({
             ? `${draft.repository.split("/").pop() || draft.repository}`
             : ""}
         </span>
-        {saveDraft && (
-          <button type="button" disabled={!ready} onClick={() => void submit(saveDraft)}
-            aria-keyshortcuts="Control+S" aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
-            title={blockedReason ?? "保存需求，稍后再开始（Ctrl + S）"}
-            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-ra-border px-3 text-sm font-medium text-ra-text hover:bg-ra-light focus-visible:outline-2 focus-visible:outline-ra-accent disabled:opacity-60">
-            <FilePenLine className="size-4" aria-hidden />{storing ? "保存中…" : "存草稿"}
-          </button>
-        )}
-        <button
-          type="submit"
-          disabled={!ready}
-          aria-label={
-            showAssistants && !planOnly
-              ? draft.teamMode
-                ? "下一步，保存需求并查看计划"
-                : "开始，直接创建并启动单任务"
-              : "创建并审阅目标"
-          }
-          aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
-          title={
-            blockedReason ?? (showAssistants && !planOnly
-              ? draft.teamMode
-                ? "保存需求并查看计划"
-                : "直接创建并启动单任务"
-              : "创建并审阅目标")
-          }
-          className={cn(
-            "inline-flex h-10 shrink-0 items-center justify-center rounded-lg transition",
-            showAssistants ? "gap-1.5 px-4 text-sm font-medium" : "w-10",
-            ready
-              ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover"
-              : "bg-ra-tertiary/60 text-ra-text-tertiary",
+        <div className={saveDraft ? "ml-auto inline-flex shrink-0 items-center gap-2" : "contents"}>
+          {saveDraft && (
+            <button type="button" disabled={!ready} onClick={() => void submit(saveDraft)}
+              aria-keyshortcuts="Control+S" aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
+              title={blockedReason ?? "保存需求，稍后再开始（Ctrl + S）"}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-ra-border px-3 text-sm font-medium text-ra-text hover:bg-ra-light focus-visible:outline-2 focus-visible:outline-ra-accent disabled:opacity-60">
+              <FilePenLine className="size-4" aria-hidden />{storing ? "保存中…" : "存草稿"}
+            </button>
           )}
-        >
-          {showAssistants && <span>
-            {!storing && (saving || (newTool && picker.isPending)) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
-          </span>}
-          <ArrowUp className="h-4 w-4" aria-hidden="true" />
-        </button>
+          <button
+            type="submit"
+            disabled={!ready}
+            aria-label={
+              showAssistants && !planOnly
+                ? draft.teamMode
+                  ? "下一步，保存需求并查看计划"
+                  : "开始，直接创建并启动单任务"
+                : "创建并审阅目标"
+            }
+            aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
+            title={
+              blockedReason ?? (showAssistants && !planOnly
+                ? draft.teamMode
+                  ? "保存需求并查看计划"
+                  : "直接创建并启动单任务"
+                : "创建并审阅目标")
+            }
+            className={cn(
+              "inline-flex h-10 shrink-0 items-center justify-center rounded-lg transition",
+              showAssistants ? "gap-1.5 px-4 text-sm font-medium" : "w-10",
+              saveDraft && "px-3",
+              ready
+                ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover"
+                : "bg-ra-tertiary/60 text-ra-text-tertiary",
+            )}
+          >
+            {showAssistants && <span>
+              {!storing && (saving || (newTool && picker.isPending)) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
+            </span>}
+            <ArrowUp className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {!compact && !(newTool && isOpenCode) && (
