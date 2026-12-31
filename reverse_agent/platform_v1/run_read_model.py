@@ -15,6 +15,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
+from .nerelan_answer import answer_tables
 from .run_store import TaskStore, TaskStoreError, normalize_task_event_type, server_tool_phase
 
 MAX_RUNS = 100
@@ -732,6 +733,8 @@ class RunReadModel:
                                        stale_after=self._stale_after_seconds)
                     live = {"state": detail["state"], "last_activity_at": detail["last_activity_at"],
                             "stage": self._stage(task, durable_run, self.control_store.get_publication(task.id))}
+                summary = _safe_prose(record["summary"], limit=TIMELINE_SUMMARY_CHARS)
+                tables = answer_tables(summary) if len(summary) < TIMELINE_SUMMARY_CHARS else []
                 attempts.append({
                     "index": index + 1,
                     "task_id": task.id,
@@ -753,7 +756,8 @@ class RunReadModel:
                                    "text": _safe_prose(item["text"], limit=TIMELINE_NARRATION_CHARS)}
                                   for item in record["narration"]],
                     "tool_actions": record["tool_actions"],
-                    "summary": _safe_prose(record["summary"], limit=TIMELINE_SUMMARY_CHARS),
+                    "summary": summary,
+                    **({"summary_tables": tables} if tables else {}),
                 })
             steps.append({
                 "plan_task_id": _safe_text(link.get("plan_task_id"), limit=64),

@@ -251,8 +251,9 @@ export interface PlatformTimelineAttempt {
   narration?: Array<{ timestamp: string; text: string }>;
   /** Tool calls recorded at exit; their details were not kept for older runs. */
   tool_actions?: number;
-  /** The agent's final response. */
+  /** The agent's final response. Table offsets refer to this exact public text. */
   summary?: string;
+  summary_tables?: Array<{ start: number; end: number; rows: string[][] }>;
 }
 
 export interface PlatformTaskActivity {

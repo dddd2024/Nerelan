@@ -362,6 +362,8 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
   const completed = rows.filter(row => row.raw === "READY_FOR_REVIEW");
   const demoCompleted = rows.filter(row => row.raw === "READY_FOR_REVIEW_FIXTURE");
   const stopped = rows.filter(row => row.status.tone === "stopped");
+  // Completed timelines stop polling. An expired live clock is not a read error.
+  const finishedView = observationFresh && rows.length > 0 && completed.length + demoCompleted.length === rows.length;
   const graph = buildPlanGraph(plan, rows.map(row=>row.step.plan_task_id));
   const graphNodes = new Map(graph?.nodes.map(node => [node.id,node]));
   const graphWidth = graph ? graph.cols*NODE_W+(graph.cols-1)*COL_GAP : 0;
@@ -464,7 +466,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
           <span className="track-mark" aria-hidden="true"><Activity size={19} strokeWidth={1.7}/></span>
           <div>
             <h2>执行轨迹</h2>
-            <p>{!hasTimeline ? "尚未取得执行明细" : fresh ? "按计划步骤展示" : "显示上次记录 · 暂未确认最新状态"}</p>
+            <p>{!hasTimeline ? "尚未取得执行明细" : finishedView ? "已结束的步骤记录" : fresh ? "按计划步骤展示" : "显示上次记录 · 暂未确认最新状态"}</p>
           </div>
         </div>
         <div className="track-summary" aria-live="polite">

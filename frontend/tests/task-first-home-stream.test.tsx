@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { screen } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
+import { GoalThread } from "@/components/goal-thread";
 import { GoalProgress } from "@/components/goal-progress";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { renderWithProviders } from "./test-utils";
@@ -57,4 +58,28 @@ describe("task-first active Goal workspace", () => {
     expect(source).toContain("platform.coordinator.enabled");
     expect(source).toContain('? "sr-only"');
   });
+});
+
+it("renders a final table as accessible text and keeps the original markup available", async () => {
+  const unsafe = '<img src="https://example.invalid/pixel">';
+  const source = "| 输入 | 结果 |\n|---|---|\n| " + unsafe + " | 未验证 |";
+  const goal: PlatformGoal = { ...GOAL, status: "COMPLETED",
+    task_links: [{ ...GOAL.task_links![0], status: "READY_FOR_REVIEW" }] };
+  const view = renderWithProviders(<GoalThread goal={goal} timeline={{
+    goal: { ...goal }, plan: [], steps: [{
+      plan_task_id: "T001", title: "Check", status: "READY_FOR_REVIEW",
+      attempts: [{ index: 1, task_id: "task-v8", status: "READY_FOR_REVIEW",
+        events: [], events_total: 0, events_truncated: false, changed_files: [], validation: null,
+        summary: source, summary_tables: [{ start: 0, end: 3, rows: [["输入", "结果"], [unsafe, "未验证"]] }] }],
+    }],
+  }} />);
+  const table = await screen.findByRole("table", { name: "助手答复中的表格" });
+  expect(within(table).getByRole("columnheader", { name: "输入" })).toHaveAttribute("scope", "col");
+  expect(within(table).getByRole("cell", { name: unsafe })).toBeVisible();
+  expect(within(table).getByRole("cell", { name: "未验证" })).toBeVisible();
+  const toggle = screen.getByText("查看表格原文");
+  fireEvent.click(toggle);
+  expect(toggle.closest("details")?.open).toBe(true);
+  expect(toggle.parentElement?.querySelector("pre")?.textContent).toBe(source);
+  expect(view.container.querySelector("img")).toBeNull();
 });
