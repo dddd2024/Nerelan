@@ -25,4 +25,4 @@
 
 新需求先测反例再独审。记录返工和等待。旧任务不追加模型尝试，不重开 E1/T2。
 
-[独立演示](frontend/e2e/home.spec.ts)可确认计划，不接宿主。保留待办：`critical-user-journey.spec.ts` 去除预填、无密钥短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认的重复操作复用。
+[独立演示](frontend/e2e/critical-user-journey.spec.ts)从输入需求走到[单步执行](frontend/tests/goal-timeline.test.tsx)和回看记录，不接宿主。保留待办：无密钥短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认的重复操作复用。

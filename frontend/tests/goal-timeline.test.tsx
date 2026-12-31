@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
+import userEvent from "@testing-library/user-event";
 import { type ReactNode } from "react";
 import { render, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -277,6 +278,82 @@ function renderThread(goal: PlatformGoal, data?: PlatformGoalTimeline) {
 }
 
 describe("GoalThread attempts", () => {
+  const request = "整理示例清单并检查重复项";
+  const single: PlatformGoal = {
+    ...GOAL, title: request, objective: request, status: "RUNNING", orchestration_mode: "single",
+    tasks: [{ id: "T001", title: request, dependencies: [] }],
+    task_links: [{ task_id: "task-3", plan_task_id: "T001", status: "QUEUED", title: request, executor_kind: "codex" }],
+  };
+
+  it("keeps a queued step out of the conversation until the assistant has something to say", async () => {
+    const user = userEvent.setup();
+    renderThread(single);
+    const stage = screen.getByTestId("goal-execution-stage");
+    expect(stage).toHaveTextContent("尚未取得执行明细");
+    expect(stage).toHaveTextContent("Codex");
+    expect(stage).not.toHaveTextContent(request);
+    expect(stage).not.toHaveTextContent(/未开始|暂无本次活动明细/);
+    expect(screen.getByTestId("thread-user-message")).toHaveTextContent(request);
+    expect(screen.queryByTestId("thread-attempt-header")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("thread-assistant-message")).not.toBeInTheDocument();
+    expect(within(stage).getByRole("link", { name: "查看第 1 步运行记录" })).toHaveAttribute("href", "/runs?task=task-3");
+    await user.click(screen.getByRole("button", { name: "收起执行轨迹" }));
+    expect(screen.getByRole("button", { name: "展开执行轨迹" })).toHaveFocus();
+    expect(screen.queryByTestId("thread-assistant-message")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "展开执行轨迹" }));
+    expect(screen.getByRole("button", { name: "收起执行轨迹" })).toHaveFocus();
+    await user.click(screen.getByText("步骤与改动详情"));
+    expect(screen.getByTestId("goal-panel-step-T001")).toHaveTextContent(request);
+  });
+
+  it("keeps activity, stale warnings and assistant text separate as a single task starts", async () => {
+    const goal: PlatformGoal = { ...single, task_links: [{ ...single.task_links![0], status: "RUNNING" }] };
+    const run = {
+      ...attempt(1, "task-3", "RUNNING", "", null),
+      live: { state: "ACTIVE", last_activity_at: secondsAgo(2) },
+      events: [activity("a", "READ", "Repository read", { path: "checklist.ts", task_id: "task-3", timestamp: secondsAgo(2) })],
+      summary: "清单里有两项重名。", events_total: 1,
+    };
+    const data: PlatformGoalTimeline = { ...timeline, goal: { ...goal }, steps: [{ ...timeline.steps[0], attempts: [run] }] };
+    const { rerender } = render(<MemoryRouter><GoalThread goal={goal} timeline={data} observationFresh /></MemoryRouter>);
+    const stage = screen.getByTestId("goal-execution-stage");
+    expect(stage).toHaveTextContent("有新活动");
+    expect(stage).toHaveTextContent("checklist.ts");
+    expect(stage).not.toHaveTextContent(request);
+    await waitFor(() => expect(turn("task-3")).toHaveTextContent("清单里有两项重名。"));
+    expect(screen.getByTestId("thread-tool-a")).toHaveTextContent("checklist.ts");
+    rerender(<MemoryRouter><GoalThread goal={goal} timeline={data} observationFresh={false} /></MemoryRouter>);
+    expect(stage).toHaveTextContent("暂未确认最新状态");
+    expect(stage).not.toHaveTextContent("有新活动");
+    expect(turn("task-3")).toHaveTextContent("清单里有两项重名。");
+  });
+
+  it("shows a progress sentence once and keeps a blocked live state visible", async () => {
+    const goal: PlatformGoal = { ...single, task_links: [{ ...single.task_links![0], status: "RUNNING" }] };
+    const description = "正在逐项核对清单。";
+    const run = {
+      ...attempt(1, "task-3", "RUNNING", "", null),
+      live: { state: "BLOCKED", last_activity_at: secondsAgo(2) },
+      events: [activity("a", "PLAN", "Task planned", { task_id: "task-3", timestamp: secondsAgo(2),
+        type: "EXECUTOR_PROGRESS", progress_kind: "text", description })],
+      events_total: 1,
+    };
+    const data = { ...timeline, goal: { ...goal }, steps: [{ ...timeline.steps[0], attempts: [run] }] };
+    render(<MemoryRouter><GoalThread goal={goal} timeline={data} observationFresh /></MemoryRouter>);
+    const stage = screen.getByTestId("goal-execution-stage");
+    expect(stage).toHaveTextContent("已阻塞");
+    expect(stage).not.toHaveTextContent(description);
+    await waitFor(() => expect(turn("task-3")).toHaveTextContent(description));
+  });
+
+  it("keeps the full context for a new attempt before its earlier timeline arrives", () => {
+    renderThread({ ...single, task_links: [{ ...single.task_links![0],
+      attempts: [{ task_id: "task-1", status: "INTERRUPTED" }],
+    }] });
+    expect(screen.getByTestId("execution-step-T001")).toHaveTextContent(request);
+    expect(screen.getByTestId("thread-attempt-header")).toHaveTextContent("等待开始");
+  });
+
   it("preserves the surviving speech node in a moving event window", () => {
     const goal: PlatformGoal = { ...GOAL, status: "RUNNING", task_links: GOAL.task_links?.map(link => ({
       ...link, status: "RUNNING", failure: null,
