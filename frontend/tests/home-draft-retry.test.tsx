@@ -145,3 +145,55 @@ it("a user edit after a lost receipt starts a new operation rather than reusing 
   expect(writes[1].idempotency_key).toMatch(/^ui-goal-/);
   expect(writes[0].idempotency_key).not.toBe(writes[1].idempotency_key);
 });
+
+it("saves an offline desktop request and reopens it from home without starting execution", async () => {
+  vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+  const app = { repository: "local/nerelan-app-one", repo_dir: "D:/apps/one", mode: "local",
+    default_branch: "main", validation_profile: "offline_html", app_title: "离线清单" };
+  const writes: { path: string; body: Record<string, unknown> }[] = [];
+  const goals: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      writes.push({ path, body });
+      if (path === "/api/projects/create-app") return Response.json({ project: app, validation_label: "离线网页" });
+      if (path !== "/api/goals") throw new Error("unexpected write");
+      const goal = { ...body, title: body.objective, id: "saved-one", revision: 1, status: "DRAFT", task_links: [] };
+      goals.push(goal);
+      return Response.json(goal, { status: 201 });
+    }
+    if (path === "/api/platform/status") return Response.json({
+      desktop_assistants: { codex: "managed_login_ready" }, autonomy: {}, coordinator: { enabled: true },
+    });
+    if (path === "/api/projects") return Response.json({ projects: goals.length ? [app] : [], can_choose_local: true });
+    if (path === "/api/goals") return Response.json({ goals });
+    return Response.json([]);
+  });
+  const open = () => renderWithProviders(
+    <Routes>
+      <Route path="/" element={<HomePage />} />
+      <Route path="/approvals" element={<ReviewLocation />} />
+    </Routes>,
+  );
+  const user = userEvent.setup();
+  const first = open();
+  await user.click(await screen.findByRole("button", { name: "新建离线工具" }));
+  const save = await screen.findByRole("button", { name: "存草稿" });
+  expect(save).toBeDisabled();
+  await user.type(screen.getByLabelText("描述最终目标"), "对比两份本机清单");
+  await user.click(save);
+  await screen.findByText("?goal=saved-one");
+  expect(writes.map(write => write.path)).toEqual(["/api/projects/create-app", "/api/goals"]);
+  expect(writes[1].body).toMatchObject({
+    objective: "对比两份本机清单", executor_kind: "codex", orchestration_mode: "single", repository: app.repository,
+  });
+  first.unmount();
+  window.sessionStorage.clear();
+  open();
+  const recent = await screen.findByTestId("recent-goal-saved-one");
+  expect(screen.queryByRole("button", { name: /打开已保存版/ })).not.toBeInTheDocument();
+  await user.click(recent);
+  await screen.findByText("?goal=saved-one");
+  expect(writes).toHaveLength(2);
+});

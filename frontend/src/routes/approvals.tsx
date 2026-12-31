@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { ShieldCheck } from "lucide-react";
+import { CircleCheck, ShieldCheck } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
 import { ErrorState } from "@/components/error-state";
@@ -100,13 +100,28 @@ function GoalDetail({
     setConfigurationReady(ready);
     setConfigurationIssue(issue ?? "");
   }, []);
-  const localProject = useRegisteredProjects().data?.find(
+  const projects = useRegisteredProjects();
+  const localProject = projects.data?.find(
     (item) => item.mode === "local" && item.repository === goal.repository,
   );
   const canPlan = goal.status === "DRAFT";
   const cardStart = goal.status === "PLANNED";
   const issue = issueRef(goal);
   const legacyApproved = goal.status === "APPROVED";
+
+  const desktopDraft = canPlan && projects.canChooseLocal && !goal.task_links?.length
+    && goal.orchestration_mode === "single" && goal.executor_kind !== "deterministic_fixture";
+  const planButton = canPlan && (
+    <button
+      type="button"
+      data-testid="approval-plan-button"
+      disabled={pending || editing || !configurationReady}
+      onClick={onPlan}
+      className="rounded-lg bg-ra-accent px-4 py-2 text-sm font-medium text-ra-base disabled:opacity-50"
+    >
+      生成计划
+    </button>
+  );
 
   const displayTitle = goalTitle(goal, 160);
   const fullObjective = (objectiveText(goal) || goal.objective || "").trim();
@@ -116,7 +131,8 @@ function GoalDetail({
   return (
     <section
       data-testid="approval-goal-detail"
-      className="min-w-0 break-words rounded-2xl border border-ra-border bg-ra-base p-5"
+      className={cn("min-w-0 break-words rounded-2xl border border-ra-border",
+        desktopDraft ? "bg-ra-input p-6 shadow-[var(--ra-shadow-1)]" : "bg-ra-base p-5")}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -127,12 +143,18 @@ function GoalDetail({
               </a>
             </p>
           ) : null}
-          <h2 className="mt-0.5 text-xl font-semibold text-ra-text" title={goal.title}>{displayTitle}</h2>
+          {desktopDraft ? (
+            <h2 className="flex items-center gap-2 text-lg font-semibold text-ra-text">
+              <CircleCheck aria-hidden className="size-5 text-ra-accent" />{editing ? "编辑需求" : "草稿已保存"}
+            </h2>
+          ) : <h2 className="mt-0.5 text-xl font-semibold text-ra-text" title={goal.title}>{displayTitle}</h2>}
           {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
             {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
             原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
           </p>}
-          {showObjective ? (
+          {desktopDraft ? (!editing && <p className="mt-4 max-w-prose whitespace-pre-wrap text-base leading-7 text-ra-text">
+            {goal.objective}
+          </p>) : showObjective ? (
             <details className="group mt-2">
               <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
                 <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
@@ -144,7 +166,7 @@ function GoalDetail({
           ) : null}
         </div>
         <span className="rounded-full bg-ra-light px-2.5 py-1 text-xs text-ra-text-secondary">
-          {STATUS_LABELS[goal.status]}
+          {desktopDraft ? "尚未执行" : STATUS_LABELS[goal.status]}
         </span>
       </div>
 
@@ -153,16 +175,17 @@ function GoalDetail({
         className="mt-3 text-xs text-ra-text-secondary"
         title={`${executionModeLabel(goal)} · ${goal.binding_ref || "default"} · ${localProject?.repoDir || goal.repository}`}
       >
-        {compactExecutorLabel(goal)} · {compactModelLabel(goal)} · {projectDisplayName}
+        {desktopDraft && goal.binding_ref?.startsWith("codex-auto-") ? "本机 Codex" :
+          <>{compactExecutorLabel(goal)} · {compactModelLabel(goal)}</>} · {projectDisplayName}
       </p>
 
-      {canPlan && goal.orchestration_mode === "single" && goal.executor_kind !== "deterministic_fixture" && (
-        <p className="mt-4 rounded-lg bg-ra-accent/5 px-3 py-2.5 text-sm leading-6 text-ra-text-secondary">
-          <strong className="mr-2 font-medium text-ra-text">草稿已保存</strong>
-          还没有开始执行。可以修改需求，或稍后从“目标”里继续。
+      {desktopDraft && !editing && (
+        <p className="mt-4 border-t border-ra-border pt-4 text-sm leading-6 text-ra-text-secondary">
+          可以关窗，稍后从“目标”继续。生成计划后，还需你确认才会执行。
         </p>
       )}
       <GoalReviewEditor goal={goal} busy={pending} onEditingChange={setEditing}
+        draftAction={desktopDraft ? planButton : undefined}
         onConfigurationReady={onConfigurationReady} onSaveConfiguration={onSaveConfiguration} onSavePlan={onSavePlan} />
       {!configurationReady && canPlan && <p className="mt-3 text-sm text-ra-text-secondary">
         {configurationIssue || "暂时无法开始。请确认选好了项目和助手。"}
@@ -209,18 +232,8 @@ function GoalDetail({
 
       {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
 
-      <div className="mt-6 flex flex-wrap items-end gap-3">
-        {canPlan && (
-          <button
-            type="button"
-            data-testid="approval-plan-button"
-            disabled={pending || editing || !configurationReady}
-            onClick={onPlan}
-            className="rounded-lg bg-ra-accent px-4 py-2 text-sm font-medium text-ra-base disabled:opacity-50"
-          >
-            生成计划
-          </button>
-        )}
+      <div className="mt-6 flex flex-wrap items-end gap-3 empty:hidden">
+        {!desktopDraft && planButton}
         {legacyApproved && (
           <p data-testid="approval-legacy-approved" className="text-sm text-ra-text-secondary">
             这个目标是按旧流程批准的，执行窗口只接受「计划已生成、尚未批准」的目标。

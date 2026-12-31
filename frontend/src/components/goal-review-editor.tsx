@@ -1,5 +1,5 @@
 import { AgentPlanButton } from "@/components/agent-plan-button";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useBindings } from "@/hooks/use-model-access";
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import { useRepositories } from "@/hooks/use-repositories";
@@ -12,6 +12,7 @@ import type { FunctionalCheckInput } from "@/types";
 interface Props {
   goal: PlatformGoal;
   busy: boolean;
+  draftAction?: ReactNode;
   onEditingChange: (editing: boolean) => void;
   /** ``issue`` names the first unmet requirement when not ready. */
   onConfigurationReady: (ready: boolean, issue?: string) => void;
@@ -27,7 +28,7 @@ function configuration(goal: PlatformGoal): GoalConfigurationInput {
 const fieldClass = "mt-1 w-full rounded-lg border border-ra-border bg-ra-base px-3 py-2 text-sm text-ra-text";
 const buttonClass = "rounded-lg border border-ra-border px-3 py-2 text-sm text-ra-text disabled:opacity-50";
 
-export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationReady, onSaveConfiguration, onSavePlan }: Props) {
+export function GoalReviewEditor({ goal, busy, draftAction, onEditingChange, onConfigurationReady, onSaveConfiguration, onSavePlan }: Props) {
   const [mode, setMode] = useState<"configuration" | "plan" | null>(null);
   const [base, setBase] = useState(goal);
   const [draft, setDraft] = useState(() => configuration(goal));
@@ -145,55 +146,66 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
     setTasks(tasks.map((task, item) => item === index ? { ...task, validation_checks: checks } : task));
   }
 
+  const Settings = draftAction ? "details" : "div";
   return <div className="mt-5" data-testid="goal-review-editor">
     {!mode && editable && <div className="flex flex-wrap gap-2">
-      <button type="button" className={buttonClass} disabled={busy} onClick={() => reload("configuration")}>编辑目标配置</button>
+      {draftAction}
+      <button type="button" className={buttonClass} disabled={busy} onClick={() => reload("configuration")}>
+        {draftAction ? "编辑需求" : "编辑目标配置"}
+      </button>
       {goal.status === "PLANNED" && <button type="button" className={buttonClass} disabled={busy} onClick={() => reload("plan")}>编辑当前计划</button>}
       {goal.orchestration_mode === "agent_team" && <AgentPlanButton goal={goal} busy={busy} />}
     </div>}
     {mode && <div className="space-y-4 rounded-xl border border-ra-border bg-ra-light/20 p-4">
-      <p className="text-sm font-medium">{mode === "configuration" ? "目标配置" : "计划内容"} · 版本 {base.revision}</p>
-      <p className="text-xs text-ra-text-secondary">保存修改后需要重新审阅。编辑期间不会批准或启动目标。</p>
+      {!draftAction && <p className="text-sm font-medium">{mode === "configuration" ? "目标配置" : "计划内容"} · 版本 {base.revision}</p>}
+      {!draftAction && <p className="text-xs text-ra-text-secondary">保存修改后需要重新审阅。编辑期间不会批准或启动目标。</p>}
       {(stale || !editable) && <div role="alert" className="text-sm text-ra-status-warning">
         目标状态已更新，本地输入仍保留。请重新载入后核对修改。
         <button type="button" className={`${buttonClass} ml-2`} disabled={busy} onClick={() => reload()}>放弃本地修改并重新载入</button>
       </div>}
       {mode === "configuration" ? <>
-        <label className="block text-sm">目标规格<textarea aria-label="目标规格" className={fieldClass} value={draft.objective}
-          onChange={(event) => setDraft({ ...draft, objective: event.target.value })} disabled={busy} rows={3} /></label>
-        <label className="block text-sm">执行器<select aria-label="目标执行器" className={fieldClass} value={draft.executor_kind} disabled={busy}
-          onChange={(event) => { const executor = event.target.value as PlatformGoal["executor_kind"];
-            setDraft({ ...draft, executor_kind: executor, orchestration_mode: "single", binding_ref: "" }); }}>
-          <option value="deterministic_fixture">确定性测试（无模型）</option><option value="opencode">OpenCode</option><option value="codex">Codex（单任务）</option><option value="claude_code">Claude Code（单任务）</option>
-        </select></label>
-        {isOpenCode ? <>
-          <label className="block text-sm">仓库<select aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy || repositoriesQuery.isPending}
-            onChange={(event) => setDraft({ ...draft, repository: event.target.value })}>
-            <option value="">选择仓库</option>
-            {draft.repository && !repositoryOptions.some((option) => option.value === draft.repository)
-              && <option value={draft.repository} disabled>{draft.repository}（未在当前列表中找到）</option>}
-            {repositoryOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+        <label className="block text-sm">{draftAction ? "需求内容" : "目标规格"}
+          <textarea aria-label={draftAction ? "需求内容" : "目标规格"} className={fieldClass} value={draft.objective}
+            onChange={(event) => setDraft({ ...draft, objective: event.target.value })} disabled={busy} rows={draftAction ? 5 : 3} />
+        </label>
+        <Settings className="space-y-4">
+          {draftAction && <summary className="cursor-pointer text-sm font-medium text-ra-text-secondary">
+            {configurationValid || !draft.objective.trim() ? "助手与项目设置" : "请核对助手与项目设置"}
+          </summary>}
+          <label className="block text-sm">执行器<select aria-label="目标执行器" className={fieldClass} value={draft.executor_kind} disabled={busy}
+            onChange={(event) => { const executor = event.target.value as PlatformGoal["executor_kind"];
+              setDraft({ ...draft, executor_kind: executor, orchestration_mode: "single", binding_ref: "" }); }}>
+            <option value="deterministic_fixture">确定性测试（无模型）</option><option value="opencode">OpenCode</option><option value="codex">Codex（单任务）</option><option value="claude_code">Claude Code（单任务）</option>
           </select></label>
-          <label className="block text-sm">模型绑定<select aria-label="目标模型绑定" className={fieldClass} value={draft.binding_ref} disabled={busy || bindingsQuery.isPending}
-            onChange={(event) => setDraft({ ...draft, binding_ref: event.target.value })}>
-            <option value="">选择模型绑定</option>
-            {draft.binding_ref && !bindings.some((binding) => binding.bindingId === draft.binding_ref)
-              && <option value={draft.binding_ref} disabled>{draft.binding_ref}（不可用）</option>}
-            {bindings.map((binding) => <option key={binding.bindingId} value={binding.bindingId}>{binding.name} · {binding.modelId}</option>)}
-          </select></label>
-          <label className="block text-sm">协作方式<select aria-label="目标协作方式" className={fieldClass} value={draft.orchestration_mode} disabled={busy}
-            onChange={(event) => setDraft({ ...draft, orchestration_mode: event.target.value as PlatformGoal["orchestration_mode"] })}>
-            <option value="single">单 Agent</option>
-            {!nativeSingleOnly && <option value="sequential_team">同一任务中的多 Agent 协作</option>}
-            <option value="agent_team">多 Agent 分工（按 Agent 团队派发）</option>
-          </select></label>
-          {repositoriesQuery.isError && <p role="alert">仓库列表读取失败。<button type="button" onClick={() => void repositoriesQuery.refetch()}>重试仓库列表</button></p>}
-          {bindingsQuery.isError && <p role="alert">模型绑定读取失败。<button type="button" onClick={() => void bindingsQuery.refetch()}>重试模型绑定</button></p>}
-          {(bindingsQuery.isPending || repositoriesQuery.isPending) && <p className="text-sm">正在读取仓库与模型绑定…</p>}
-          {!bindingsQuery.isPending && !bindingsQuery.isError && bindings.length === 0 && <p className="text-sm">暂无可用的 OpenCode 模型绑定，请先在设置中配置。</p>}
-          {!repositoriesQuery.isPending && !repositoriesQuery.isError && repositoryOptions.length === 0 && <p className="text-sm">暂无可选仓库。</p>}
-        </> : <label className="block text-sm">仓库<input aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy}
-          onChange={(event) => setDraft({ ...draft, repository: event.target.value })} /></label>}
+          {isOpenCode ? <>
+            <label className="block text-sm">仓库<select aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy || repositoriesQuery.isPending}
+              onChange={(event) => setDraft({ ...draft, repository: event.target.value })}>
+              <option value="">选择仓库</option>
+              {draft.repository && !repositoryOptions.some((option) => option.value === draft.repository)
+                && <option value={draft.repository} disabled>{draft.repository}（未在当前列表中找到）</option>}
+              {repositoryOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select></label>
+            <label className="block text-sm">模型绑定<select aria-label="目标模型绑定" className={fieldClass} value={draft.binding_ref} disabled={busy || bindingsQuery.isPending}
+              onChange={(event) => setDraft({ ...draft, binding_ref: event.target.value })}>
+              <option value="">选择模型绑定</option>
+              {draft.binding_ref && !bindings.some((binding) => binding.bindingId === draft.binding_ref)
+                && <option value={draft.binding_ref} disabled>{draft.binding_ref}（不可用）</option>}
+              {bindings.map((binding) => <option key={binding.bindingId} value={binding.bindingId}>{binding.name} · {binding.modelId}</option>)}
+            </select></label>
+            <label className="block text-sm">协作方式<select aria-label="目标协作方式" className={fieldClass} value={draft.orchestration_mode} disabled={busy}
+              onChange={(event) => setDraft({ ...draft, orchestration_mode: event.target.value as PlatformGoal["orchestration_mode"] })}>
+              <option value="single">单 Agent</option>
+              {!nativeSingleOnly && <option value="sequential_team">同一任务中的多 Agent 协作</option>}
+              <option value="agent_team">多 Agent 分工（按 Agent 团队派发）</option>
+            </select></label>
+            {repositoriesQuery.isError && <p role="alert">仓库列表读取失败。<button type="button" onClick={() => void repositoriesQuery.refetch()}>重试仓库列表</button></p>}
+            {bindingsQuery.isError && <p role="alert">模型绑定读取失败。<button type="button" onClick={() => void bindingsQuery.refetch()}>重试模型绑定</button></p>}
+            {(bindingsQuery.isPending || repositoriesQuery.isPending) && <p className="text-sm">正在读取仓库与模型绑定…</p>}
+            {!bindingsQuery.isPending && !bindingsQuery.isError && bindings.length === 0 && <p className="text-sm">暂无可用的 OpenCode 模型绑定，请先在设置中配置。</p>}
+            {!repositoriesQuery.isPending && !repositoriesQuery.isError && repositoryOptions.length === 0 && <p className="text-sm">暂无可选仓库。</p>}
+          </> : <label className="block text-sm">仓库<input aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy}
+            onChange={(event) => setDraft({ ...draft, repository: event.target.value })} /></label>}
+        </Settings>
       </> : <>
         {tasks.map((task, index) => <fieldset key={task.id} className="space-y-2 rounded-lg border border-ra-border p-3">
           <legend className="text-xs">{task.id} · 前置任务：{task.dependencies.join("、") || "无"}</legend>
@@ -258,7 +270,7 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
       {error && <p role="alert" className="text-sm text-ra-status-error">{error}</p>}
       <div className="flex flex-wrap gap-2">
         <button type="button" className={buttonClass} disabled={busy || stale || !editable || (mode === "configuration" ? !configurationValid : !planValid)} onClick={() => void save()}>
-          {mode === "configuration" ? "保存目标配置" : "保存计划修改"}
+          {draftAction ? "保存草稿" : mode === "configuration" ? "保存目标配置" : "保存计划修改"}
         </button>
         <button type="button" className={buttonClass} disabled={busy} onClick={() => setMode(null)}>取消编辑</button>
       </div>

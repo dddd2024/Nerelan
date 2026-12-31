@@ -52,7 +52,10 @@ const DRAFT_STORAGE_KEY = "nerelan.goal-composer.draft.v1";
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9._:-]{8,160}$/;
 
 // A same-tab remount can observe the save for the exact draft it restored.
-const savingDrafts = new Map<string, ReturnType<GoalComposerProps["onSubmit"]>>();
+const savingDrafts = new Map<string, {
+  promise: ReturnType<GoalComposerProps["onSubmit"]>;
+  draftOnly: boolean;
+}>();
 
 function createOperationId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -253,8 +256,8 @@ export function GoalComposer({
 }: GoalComposerProps) {
   const [draft, setDraft] = useState<GoalComposerDraft>(readDraft);
   const [restoredSave, setRestoredSave] = useState(() => {
-    const promise = savingDrafts.get(draft.operationId);
-    return promise ? { operationId: draft.operationId, promise } : null;
+    const pending = savingDrafts.get(draft.operationId);
+    return pending ? { operationId: draft.operationId, ...pending } : null;
   });
   const [bindingTouched, setBindingTouched] = useState(false);
   const [choiceStorageError, setChoiceStorageError] = useState(false);
@@ -446,6 +449,7 @@ export function GoalComposer({
   const selectedExecutorUnavailable = showAssistants && !draft.teamMode && draft.executorKind !== "deterministic_fixture"
     && !usableExecutors.some((item) => item.id === draft.executorKind);
   const saving = busy || restoredSave?.operationId === draft.operationId;
+  const storing = savingDrafts.get(draft.operationId)?.draftOnly === true;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
     repositoryReady && !projectUnavailable && !folderError &&
@@ -462,7 +466,9 @@ export function GoalComposer({
    * The missing-binding case is deliberately not repeated here: the options
    * row already states it next to the binding field itself.
    */
-  const blockedReason = saving
+  const blockedReason = storing
+    ? "正在保存草稿，请先别关窗。不会启动任务。"
+    : saving
     ? "正在创建目标…"
     : choiceStorageError ? "无法保存或确认本次执行器选择，请检查浏览器存储后重新选择。"
     : unconfirmedChoice
@@ -613,7 +619,7 @@ export function GoalComposer({
     let saved: SavedGoal | void;
     try {
       const promise = newTool ? submitTool(submitted, send) : send(submitted);
-      savingDrafts.set(submitted.operationId, promise);
+      savingDrafts.set(submitted.operationId, { promise, draftOnly: send === onSaveDraft });
       saved = await promise;
     } catch (error) {
       reportSubmissionError(submitted.operationId, error);
@@ -828,7 +834,7 @@ export function GoalComposer({
             aria-keyshortcuts="Control+S" aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
             title={blockedReason ?? "保存需求，稍后再开始（Ctrl + S）"}
             className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-ra-border px-3 text-sm font-medium text-ra-text hover:bg-ra-light focus-visible:outline-2 focus-visible:outline-ra-accent disabled:opacity-60">
-            <FilePenLine className="size-4" aria-hidden />存草稿
+            <FilePenLine className="size-4" aria-hidden />{storing ? "保存中…" : "存草稿"}
           </button>
         )}
         <button
@@ -858,7 +864,7 @@ export function GoalComposer({
           )}
         >
           {showAssistants && <span>
-            {saving || (newTool && picker.isPending) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
+            {!storing && (saving || (newTool && picker.isPending)) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
           </span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -929,6 +935,7 @@ export function GoalComposer({
       )}
       {blockedReason ? (
         <p
+          role="status"
           id="goal-composer-blocked"
           data-testid="goal-composer-blocked"
           className="px-3 pb-2 text-xs text-ra-text-tertiary"
