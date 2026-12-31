@@ -1567,6 +1567,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             "service": "reverse-agent-platform-v2",
             **({"desktop_assistants": self.desktop_assistants.status()} if self.desktop_assistants else {}),
             "instance": _instance_metadata(self.store, self.autonomy_service),
+            **_daily_version(coordinator, self.execution_authority_sha, self.planning_sha),
             "autonomy": self.autonomy_service.status(),
             "coordinator": coordinator.status() if coordinator is not None else {
                 "enabled": False,
@@ -1997,6 +1998,18 @@ def _configured_autonomy(store: TaskStore, control: PlatformControlStore,
     # Owner windows are the only authority; the delegated policy-authority
     # mode (REVERSE_AGENT_POLICY_AUTHORITY_PIN_JSON) was retired in #1575.
     return AutonomyService(control_store=control, capabilities=capabilities)
+
+
+def _daily_version(coordinator, authority: str, planning: str) -> dict:
+    """Only display the loaded host identity, never infer it from a project or moving branch."""
+    latest = os.environ.get("NERELAN_DAILY_LATEST")
+    if latest is None:
+        return {}
+    revision = getattr(coordinator, "host_code_version", None)
+    verified = (isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
+                and revision == authority == planning)
+    return {"daily": {"running": revision if verified else None,
+                      "latest": latest if re.fullmatch("[0-9a-f]{40}", latest) else None}}
 
 
 def _instance_metadata(store: TaskStore, autonomy: AutonomyService | None = None) -> dict[str, str]:
