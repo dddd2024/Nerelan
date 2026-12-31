@@ -476,7 +476,7 @@ describe("Task detail local delivery", () => {
     const { fetchMock, deliverBodies } = stubHost({
       projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
       task: taskResponse({ executor_kind: "codex", binding_ref: "native", goal_id: DELIVERED.goal_id,
-        frontend_task: { id: TASK_ID, title: "Tool", state: "READY_FOR_HUMAN", executor: "codex" },
+        frontend_task: { id: TASK_ID, title: "Tool", savedCommit: DELIVERED.commit_sha, state: "READY_FOR_HUMAN", executor: "codex" },
         evidence: [{ id: "receipt", category: "LocalDelivery", label: DELIVERED.branch, value: DELIVERED.commit_sha,
           status: "info", detail: JSON.stringify({ ...DELIVERED, first_version: true }) }] }),
     });

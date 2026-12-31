@@ -38,6 +38,7 @@ function savedVersionFocus(item: SavedVersion, repo: string, role: "changes" | "
 function VersionLinks({ item, repo }: { item: SavedVersion; repo: string }) {
   return <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ra-text-secondary">
     <time dateTime={item.updated_at}>{new Date(item.updated_at).toLocaleString("zh-CN", { hour12: false })}</time>
+    <code title={item.commit_sha} className="rounded bg-ra-tertiary px-1.5 py-0.5">{item.commit_sha.slice(0, 8)}</code>
     <span>{item.file_count} 个文件</span>
     <Link data-task-list-saved-version-focus={savedVersionFocus(item, repo, "changes")}
       className="underline-offset-4 hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看改动</Link>
@@ -135,7 +136,8 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
                   <p className="min-w-0 break-words text-sm font-medium">{title(item)}</p>
                 </div>
                 <VersionLinks item={item} repo={repo} />
-                {desktop && <VersionActions view="older" receipt={versionRef(item, repo)} />}
+                {desktop && <VersionActions key={item.commit_sha} view="older" receipt={versionRef(item, repo)}
+                  canTry={item.checked === true && project.offlineApp === true} offline={project.offlineApp} />}
               </div>)}
               {original && <div className="flex flex-wrap items-center justify-between gap-3 py-3">
                 <span className="text-sm text-ra-text-secondary">首次保存前的原版</span>

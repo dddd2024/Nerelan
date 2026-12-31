@@ -111,11 +111,13 @@ export function VersionActions({ receipt, view = "detail", canTry = true, offlin
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {canTry && (view === "current" || view === "detail" || (view === "goal" && offline)) && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
+        {canTry && (view === "current" || view === "detail" || ((view === "goal" || view === "older") && offline)) && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
           disabled={save.isPending || preview.isPending} onClick={event => {
-            if (event.detail <= 1) offline ? preview.mutate() : save.mutate("try");
+            if (event.detail > 1) return;
+            if (offline) preview.mutate();
+            else save.mutate("try");
           }}>
-          {preview.isPending ? "正在打开…" : view === "goal" ? "打开这版试用" : "打开试用"}</button>}
+          {preview.isPending ? "正在打开…" : view === "goal" || view === "older" ? "打开这版试用" : "打开试用"}</button>}
         {view !== "original" && view !== "goal" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
           onClick={() => setEditing(!editing)}>{editing ? "收起" : view === "older" ? "从这版继续改" : "在这个版本上继续改"}</button>}
         {view !== "goal" && (["saved", "original"] as const).filter(version =>

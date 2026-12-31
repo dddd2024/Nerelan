@@ -245,9 +245,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
   const awaitingReview = !stop && ["READY_FOR_HUMAN", "READY_FOR_REVIEW"].includes(displayTask.state);
   const savedVersion = awaitingReview && saved && !displayTask.draftPr && saved.goalId === displayTask.goalId
-    && displayTask.functionalValidation?.status !== "FAILED" && displayTask.testStatus !== "FAIL"
-    && saved.validations.length > 0 && saved.validations.every(item => item.returncode === 0)
-    && !trialRows.some(row => row.state === "failed")
+    && displayTask.savedCommit === saved.commitSha && displayTask.testStatus !== "FAIL"
     ? saved.commitSha : undefined;
   const stateDotColor = savedVersion ? "bg-ra-status-success" : awaitingReview ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);

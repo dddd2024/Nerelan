@@ -106,9 +106,15 @@ export function HomePage() {
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
   const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
+  const { data: catalog, canChooseLocal } = useRegisteredProjects();
+  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
+  const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
+  // A saved goal can be older than the current page of recent projects.
+  const localProject = catalog?.find(project => (project.mode === "local" || project.mode === "directory")
+    && project.repository === detailGoal?.repository);
   const saved = useMemo(() => detailGoal && savedGoal(detailGoal), [detailGoal]);
   const settlementCard = useMemo(() => {
-    if (!detailGoal || saved || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
+    if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
     const steps = timelineQuery.data?.steps ?? [];
     const lastStep = [...steps].reverse().find((s) => s.attempts.length > 0) ?? steps[steps.length - 1];
     const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
@@ -127,6 +133,24 @@ export function HomePage() {
     const durationLabel = Number.isFinite(startedMs) && Number.isFinite(endedMs) && endedMs >= startedMs
       ? formatDurationMs(endedMs - startedMs)
       : undefined;
+    if (saved) return (
+      <section aria-label="本次保存记录" className="my-3 flex flex-wrap items-center gap-3 rounded-xl border border-ra-border bg-ra-input px-4 py-3">
+        <div className="min-w-0 flex-1 basis-72">
+          <h2 className="flex flex-wrap items-center gap-2 text-base font-medium text-ra-text">
+            <CheckCircle2 aria-hidden className="size-5 text-ra-status-success" />
+            已保存到本机
+            <code className="rounded bg-ra-light px-2 py-0.5 text-xs" title={saved.commit_sha}>{saved.commit_sha.slice(0, 8)}</code>
+            <span className="text-xs font-normal text-ra-text-secondary">
+              {lastAttempt?.task_id === saved.taskId && durationLabel && <>{durationLabel} · </>}实扣未知
+            </span>
+          </h2>
+          <p className="mt-1.5 text-sm leading-5 text-ra-text-secondary">{saveChecks(saved)}</p>
+        </div>
+        {saved.trials && canChooseLocal && localProject?.offlineApp && localProject.mode === "local" &&
+          <VersionActions key={saved.taskId + saved.commit_sha} view="goal" offline
+            receipt={{ taskId: saved.taskId, repository: detailGoal.repository, commitSha: saved.commit_sha }} />}
+      </section>
+    );
     const proof = lastStep?.functional_validation
       ? normalizeFunctionalValidation(lastStep.functional_validation, executorRaw)
       : null;
@@ -178,13 +202,7 @@ export function HomePage() {
         backLabel="返回目标列表"
       />
     );
-  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data, saved]);
-  const { data: catalog, canChooseLocal } = useRegisteredProjects();
-  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
-  const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
-  // A saved goal can be older than the current page of recent projects.
-  const localProject = catalog?.find(project => (project.mode === "local" || project.mode === "directory")
-    && project.repository === detailGoal?.repository);
+  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data, saved, canChooseLocal, localProject]);
   const platform = statusQuery.data;
   const accountPool = useAccountPool().data;
   // The goal's own window: several continuous runs can be active at once.
@@ -408,21 +426,6 @@ export function HomePage() {
               {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
-              {saved && (
-                <section aria-label="本次保存记录" className="my-3 flex flex-wrap items-center gap-3 rounded-xl border border-ra-border bg-ra-input px-4 py-3">
-                  <div className="min-w-0 flex-1 basis-72">
-                    <h2 className="flex items-center gap-2 text-base font-medium text-ra-text">
-                      <CheckCircle2 aria-hidden className="size-5 text-ra-status-success" />
-                      已保存到本机
-                      <code className="rounded bg-ra-light px-2 py-0.5 text-xs" title={saved.commit_sha}>{saved.commit_sha.slice(0, 8)}</code>
-                    </h2>
-                    <p className="mt-1.5 text-sm leading-5 text-ra-text-secondary">{saveChecks(saved)}</p>
-                  </div>
-                  {saved.trials && canChooseLocal && localProject?.offlineApp && localProject.mode === "local" &&
-                    <VersionActions key={saved.taskId + saved.commit_sha} view="goal" offline
-                      receipt={{ taskId: saved.taskId, repository: detailGoal.repository, commitSha: saved.commit_sha }} />}
-                </section>
-              )}
               {settlementCard}
             </div>
             <GoalThread

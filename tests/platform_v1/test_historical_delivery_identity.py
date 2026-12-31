@@ -149,7 +149,9 @@ def test_goal_and_task_list_use_same_save_without_leaking_receipt_paths():
             snapshot = service.timeline_snapshot(goal.id)
             public = handler._task_response(store.get_task(task.id), list_view=True)
             assert public["status"] == "READY_FOR_REVIEW" and not public["evidence"]
-            assert public["frontend_task"].get("savedCommit") == (sha if correct else None)
+            detail = handler._task_response(store.get_task(task.id))
+            for result in [detail, public]:
+                assert result["frontend_task"].get("savedCommit") == (sha if correct else None)
             assert snapshot["task_links"][0].get("local_save") == ({"commit_sha": sha} if correct else None)
             assert "private-path" not in json.dumps([public, snapshot])
             assert snapshot["remote_acceptance"] == "NOT_OBSERVED"

@@ -71,9 +71,8 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
 
   // Local delivery is independent of the original execution state. Keep
   // the incoming order for history even when saves interleave with failures.
-  const saved = tasks.filter(task => task.savedCommit);
-  const position = new Map(tasks.map((task, index) => [task, index]));
-  if (saved.length) tasks = tasks.filter(task => !task.savedCommit);
+  const all = tasks;
+  if (tasks.some(task => task.savedCommit)) tasks = tasks.filter(task => !task.savedCommit);
 
   // A queued task waits for a window to dispatch it, not for the Owner: it gets
   // its own folded group, so 需要你处理 lists only what the Owner can act on.
@@ -90,9 +89,10 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
       t.state !== "RUNNING",
   );
 
-  if (saved.length) {
-    recent.push(...saved);
-    recent.sort((a, b) => position.get(a)! - position.get(b)!);
+  if (all !== tasks) {
+    const history = new Set(recent);
+    recent.length = 0;
+    for (const task of all) if (task.savedCommit || history.has(task)) recent.push(task);
   }
 
   return (
