@@ -66,7 +66,7 @@ def _pool_alerts(pool: Mapping[str, Any], config: MultiAccountConfig) -> Iterabl
         # A failed health screen is not evidence of quota exhaustion.
         missing = all(a.get("health") in ("STALE", "UNKNOWN") for a in accounts)
         detail = ("暂无账户通过健康筛查。额度读数已过期或缺失，当前余量未知。能否执行以派发时的检查为准。"
-                  if missing else "没有可派发账户，任务将等待额度恢复")
+                  if missing else "暂无账户通过健康筛查。请检查账户状态，能否执行以派发时的检查为准。")
         yield Alert("pool_no_usable_account", CRITICAL, "pool", detail)
     elif accounts and usable < config.alert_min_usable_accounts:
         yield Alert("pool_capacity_low", WARNING, "pool",

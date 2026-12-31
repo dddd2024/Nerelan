@@ -317,9 +317,10 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
             ) : null}
           </DeliveryActions>
         ) : null}
-        <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
-          {project?.offlineApp ? "本机离线小工具" : project?.repoDir || task.repository}
-        </span>
+        {(!saved || !project?.offlineApp) &&
+          <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
+            {project?.offlineApp ? "本机离线小工具" : project?.repoDir || task.repository}
+          </span>}
       </div>
       {!!previous.length && project?.offlineApp && <>
         <p className="mt-2 text-sm">上次没有保存为可用版本，做好的文件仍在。</p>

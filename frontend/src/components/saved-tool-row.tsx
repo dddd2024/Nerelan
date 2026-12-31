@@ -54,22 +54,20 @@ export function SavedToolRow({ repository, name, location }: {
   const busy = feedback?.kind === "reading";
   const Icon = busy ? LoaderCircle : ArrowUpRight;
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-xl border border-ra-border bg-ra-input px-4 py-3">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-2">
       <Link to={taskProjectHref(repository)!} title={location ?? name}
         className="flex min-w-0 flex-1 basis-52 items-center gap-3 rounded-lg text-ra-text hover:text-ra-accent focus-visible:ring-2 focus-visible:ring-ra-accent">
-        <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-ra-accent/10 text-ra-accent">
-          <AppWindow aria-hidden className="size-5" />
-        </span>
+        <AppWindow aria-hidden className="size-5 shrink-0 text-ra-accent" />
         <span className="min-w-0">
           <span className="block truncate text-[15px] font-medium">{name}</span>
           {location && <span dir="rtl" className="block truncate text-left text-xs text-ra-text-tertiary"><bdi dir="ltr">{location}</bdi></span>}
-          <span className="mt-0.5 flex items-center gap-1 text-xs text-ra-text-secondary">
-            离线网页 · 版本和草稿 <ChevronRight aria-hidden className="size-3.5" />
-          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1 text-xs text-ra-text-secondary">
+          版本和草稿 <ChevronRight aria-hidden className="size-3.5" />
         </span>
       </Link>
       <button type="button" onClick={event => { if (event.detail <= 1) void open(); }} disabled={busy} aria-label={"打开已保存版 · " + (location ?? name)}
-        className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg bg-ra-accent px-3.5 text-sm font-medium text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2 disabled:opacity-60">
+        className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-ra-accent hover:bg-ra-light focus-visible:outline-2 disabled:opacity-60">
         {busy ? "正在打开" : "打开已保存版"}<Icon aria-hidden className={busy ? "size-4 animate-spin" : "size-4"} />
       </button>
       {feedback && <p role={feedback.kind === "error" ? "alert" : "status"}

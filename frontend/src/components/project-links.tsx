@@ -20,11 +20,9 @@ export function projectDestination(project: RegisteredProject) {
 export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject[]) {
   const projects = localProjects(catalog).filter(project => {
     if (!project.offlineApp) return true;
-    const history = goals.filter(goal => goal.repository === project.repository);
-    // An offline seed with only unstarted requests belongs under recent
-    // goals. Don't offer to run it, or hide an app outside the current page.
-    return history.length === 0 ? Boolean(project.appTitle)
-      : history.some(goal => !needsReview(goal) || goal.local_source || goal.task_links?.length);
+    // The catalog spans all pages. The page also covers work started since the last catalog read.
+    return project.hasWorkHistory || goals.some(goal => goal.repository === project.repository
+      && (!needsReview(goal) || goal.local_source || goal.task_links?.length));
   });
   const ids = new Set(projects.map(project => project.repository));
   const recent = new Map<string, number>();
@@ -45,8 +43,7 @@ export function ProjectLinks({ projects, compact = false, desktop = false }: {
   return (
     <section aria-label="本机项目" className={compact ? "mb-4" : "mt-7"}>
       <h2 className={cn("px-2.5 py-1.5 font-medium text-ra-text-tertiary", compact ? "text-[11px]" : "text-xs")}>本机项目</h2>
-      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : desktop && projects.some(item => item.offlineApp)
-        ? "max-h-72 space-y-2 p-0.5" : "max-h-72 divide-y divide-ra-border/60")}>
+      <div className={cn("custom-scrollbar overflow-y-auto", compact ? "max-h-64" : "max-h-72 divide-y divide-ra-border/60")}>
         {projects.map(project => {
           const name = projectName(project);
           const duplicate = projects.some(other => other !== project && projectName(other) === name);

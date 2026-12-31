@@ -249,7 +249,10 @@ it("previews the selected older checked web tool and never falls back to the cur
   }));
   renderWithProviders(<ProjectVersions project={{ ...project, offlineApp: true }} desktop />);
   const previous = within(await screen.findByRole("region", { name: "旧版本" }));
-  expect(previous.getByText("bbbbbbbb")).toHaveAttribute("title", older.commit_sha);
+  const commit = previous.getByText(older.commit_sha);
+  expect(commit).not.toBeVisible();
+  await user.click(commit.closest("details")!.querySelector("summary")!);
+  expect(commit).toBeVisible();
   await user.dblClick(previous.getByRole("button", { name: "打开这版试用" }));
   expect(await previous.findByRole("alert")).toBeInTheDocument();
   expect(calls).toEqual(["/api/tasks/old-task/preview-local"]);

@@ -45,6 +45,31 @@ def app_seed(root: Path, repository: str) -> str:
         raise RepositoryWorkspaceError("app_location_invalid") from exc
 
 
+def app_catalog_history(store) -> dict[str, tuple[str, bool]]:
+    """Batch offline identities independently of the visible goal page. Never infer a usable save."""
+    with store._lock:
+        rows = store._conn.execute("""
+            WITH history AS (
+                SELECT repository FROM platform_goals
+                WHERE repository LIKE 'local/nerelan-app-%' AND status NOT IN ('DRAFT','PLANNED','APPROVED')
+                UNION SELECT g.repository FROM platform_goals g
+                JOIN platform_local_goal_sources s ON s.goal_id = g.id
+                UNION SELECT g.repository FROM platform_goals g
+                JOIN platform_goal_task_links l ON l.goal_id = g.id
+                WHERE g.repository LIKE 'local/nerelan-app-%'
+                UNION SELECT t.repository FROM tasks t JOIN task_evidence e ON e.task_id = t.id
+                WHERE e.category = 'LocalDelivery' AND t.repository LIKE 'local/nerelan-app-%'
+            ), labels AS (
+                SELECT repository, substr(title,1,64) AS title FROM platform_goals WHERE rowid IN
+                (SELECT min(rowid) FROM platform_goals WHERE repository LIKE 'local/nerelan-app-%' GROUP BY repository)
+            )
+            SELECT l.repository, l.title, h.repository IS NOT NULL
+            FROM labels l LEFT JOIN history h ON l.repository = h.repository
+            UNION ALL SELECT repository, '', 1 FROM history WHERE repository NOT IN (SELECT repository FROM labels)
+        """)
+        return {repo: (title, bool(started)) for repo, title, started in rows}
+
+
 def create_app(registry: Path, operation: str):
     """A retry after a lost reply must find the same project, never reinitialize it."""
     if not isinstance(operation, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{8,160}", operation):

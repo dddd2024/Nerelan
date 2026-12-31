@@ -1,9 +1,12 @@
 import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { MemoryRouter, Routes, Route } from "react-router";
+import { TasksPage } from "@/routes/tasks";
+import { TaskDetailPage } from "@/routes/task-detail";
+import { renderWithProviders } from "./test-utils";
+import { describe, expect, it, vi } from "vitest";
 import { TaskInbox } from "@/components/task-inbox";
 import { UnattendedStatus } from "@/components/unattended-status";
-import { diskFreeLine, diskHoldLine } from "@/lib/disk-status";
+import { diskFreeLine, diskHoldLine, taskDiskHoldLine } from "@/lib/disk-status";
 import type { DiskState, PlatformStatus } from "@/lib/platform-client";
 import type { Task } from "@/types";
 
@@ -35,8 +38,12 @@ function status(disk: DiskState | null | undefined, active = true): PlatformStat
 describe("disk status", () => {
   it("explains the hold, what waits and that it ends by itself", () => {
     render(<UnattendedStatus status={status(held)} now={now} quietWhenRunning />);
-    const banner = screen.getByTestId("disk-status");
-    expect(banner).toHaveTextContent(
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(taskDiskHoldLine(held, [])).toBe("");
+    expect(taskDiskHoldLine(held, ["other"])).toBe("");
+    expect(taskDiskHoldLine({ ...held, hold: false }, ["b"])).toBe("");
+    const banner = taskDiskHoldLine(held, ["b"]);
+    expect(banner).toBe(
       "磁盘空间不足，暂停启动新任务，3 个任务等待中 · 磁盘剩 1.8 GB（共 100 GB），低于下限 2 GB。正在运行的任务继续；空间恢复到 2.5 GB 后自动继续，不消耗重试次数。",
     );
     // The hold is the explanation; a second "no progress" warning would mislead.
@@ -45,13 +52,13 @@ describe("disk status", () => {
   it("keeps the stall warning without a hold", () => {
     render(<UnattendedStatus status={status(healthy)} now={now} quietWhenRunning />);
     expect(screen.getByRole("status")).toHaveTextContent("没有进展"); // one banner only
-    expect(screen.getByRole("status")).toHaveTextContent("磁盘剩 50 GB（共 100 GB）");
+    expect(screen.getByRole("status")).not.toHaveTextContent("磁盘剩");
     expect(screen.queryByTestId("disk-status")).toBeNull();
   });
-  it("shows low space quietly, also without a window", () => {
+  it("keeps idle low space off the global surface", () => {
     render(<UnattendedStatus status={status({ ...healthy, free_gb: 4.8, low: true }, false)} now={now} />);
-    expect(screen.getByTestId("disk-status")).toHaveTextContent("磁盘空间偏低 · 磁盘剩 4.8 GB（共 100 GB）");
-    expect(screen.getByTestId("disk-status")).not.toHaveClass("text-ra-status-warning");
+    expect(screen.queryByTestId("disk-status")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
   });
   it("renders nothing for an older host or an unreadable disk", () => {
     expect(diskHoldLine(undefined)).toBe("");
@@ -64,13 +71,56 @@ describe("disk status", () => {
     expect(container).toBeEmptyDOMElement();
   });
   it("gives queued tasks the reason in the task list", () => {
-    const task = { id: "t", title: "排队任务", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch", activity: [], changes: [], evidence: [] } as unknown as Task;
+    const task = { id: "a", title: "排队任务", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch", activity: [], changes: [], evidence: [] } as unknown as Task;
     const inbox = (queueHold?: string) => (
       <MemoryRouter><TaskInbox tasks={[task]} isLoading={false} isError={false} queueHold={queueHold} /></MemoryRouter>
     );
-    const view = render(inbox(diskHoldLine(held)));
+    const view = render(inbox(taskDiskHoldLine(held, [task.id])));
     expect(screen.getByTestId("section-queued")).toHaveTextContent("磁盘空间不足，暂停启动新任务");
     view.rerender(inbox(""));
     expect(screen.getByTestId("section-queued")).toHaveTextContent("执行窗口开启后会自动派发");
   });
+});
+
+it("distinguishes a 51st possible wait from a confirmed wait and clears upon recovery", () => {
+  const ids = Array.from({ length: 50 }, (_, i) => String(i));
+  const full = { ...held, waiting_task_ids: ids, waiting_task_count: 51 };
+  expect(taskDiskHoldLine(full, ["49"])).toBe(diskHoldLine(full));
+  expect(taskDiskHoldLine(full, ["50"])).toContain("无法确认");
+  expect(taskDiskHoldLine({ ...full, waiting_task_count: 50 }, ["50"])).toBe("");
+  expect(taskDiskHoldLine({ ...full, hold: false }, ["49"])).toBe("");
+  expect(taskDiskHoldLine(full, [])).toBe("");
+});
+
+it.each(["/tasks", "/tasks/a"])("shows one confirmed wait without requesting approval on %s", async route => {
+  vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/platform/status") return Response.json(status(held, false));
+    const task = { id: "a", status: "QUEUED", frontend_task: {
+      id: "a", title: "准备清单", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch",
+    } };
+    if (path === "/api/tasks/a") return Response.json(task);
+    if (path === "/api/tasks") return Response.json({ tasks: [task] });
+    return Response.json({});
+  });
+  try {
+    if (route === "/tasks") {
+      renderWithProviders(<TasksPage />, { initialEntries: [route] });
+      const section = await screen.findByTestId("section-queued");
+      expect(await screen.findByText(/磁盘空间不足/)).toHaveTextContent(diskHoldLine(held));
+      expect(section).not.toHaveTextContent("等待 Owner");
+      expect(section).toHaveTextContent("排队中");
+      return;
+    }
+    renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
+      { initialEntries: ["/tasks/a"] });
+    expect(await screen.findByTestId("disk-status")).toHaveTextContent(diskHoldLine(held));
+    expect(screen.getAllByText(/磁盘空间不足/)).toHaveLength(1);
+    expect(screen.getByTestId("task-detail-header")).toHaveTextContent("排队中");
+    expect(screen.getByTestId("task-detail-header")).not.toHaveTextContent("等待 Owner");
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

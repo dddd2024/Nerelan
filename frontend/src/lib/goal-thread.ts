@@ -148,9 +148,10 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
         excerpt.length >= 40 && attempt.summary?.startsWith(excerpt) ? "答复摘录"
           : text.startsWith("PowerShell · ") && event.description.startsWith('"') ? "PowerShell 命令" : null
       );
+      const traceOnly = compact && isCodexPlaceholder(event);
       parts.push({ type: "data-note", id: event.id, data: repeats > 1
-        ? { text: "收到 " + repeats + " 条 Codex 活动记录", taskId: attempt.task_id }
-        : fold ? { text, fold, taskId: attempt.task_id } : { text } });
+        ? { text: "收到 " + repeats + " 条 Codex 活动记录", taskId: attempt.task_id, traceOnly }
+        : fold ? { text, fold, taskId: attempt.task_id } : traceOnly ? { text, traceOnly } : { text } });
     } else if (TOOL_CATEGORIES.has(String(event.category)) || event.type === "EXECUTOR_PROGRESS") {
       const args: ToolArgs = { category: String(event.category), detail: eventDetail(event) || event.title };
       parts.push({ type: "tool-call", toolCallId: event.id, toolName: String(event.category).toLowerCase(), args, result: "done" });

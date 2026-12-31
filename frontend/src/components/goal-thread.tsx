@@ -104,6 +104,8 @@ function ToolRow(props: ToolCallMessagePartProps) {
 /** Consecutive tool calls fold into one row, the way agent chats show "Ran 3 commands". */
 function ToolGroup({ children, startIndex, endIndex }: PropsWithChildren<{ startIndex: number; endIndex: number }>) {
   const parts = useAuiState((state) => state.message.parts) as readonly { type: string; toolName?: string }[];
+  const { compactResult } = useContext(ThreadContext);
+  if (compactResult) return null;
   const counts = new Map<string, number>();
   for (const part of parts.slice(startIndex, endIndex + 1)) {
     if (part.type === "tool-call" && part.toolName) counts.set(part.toolName, (counts.get(part.toolName) ?? 0) + 1);
@@ -132,6 +134,12 @@ const STATE_TEXT: Record<AttemptHeader["state"], [string, string]> = {
 function AttemptHeaderPart(props: DataMessagePartProps) {
   const data = props.data as AttemptHeader;
   const [label, tone] = STATE_TEXT[data.state];
+  const { compactResult } = useContext(ThreadContext);
+  if (compactResult && data.state === "done" && data.attempts === 1) return (
+    <div className="mb-2 text-sm font-medium text-ra-text" data-testid="thread-attempt-header">
+      {data.agent || data.step}
+    </div>
+  );
   return (
     <div className="mb-3 flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-ra-border pb-2 text-[13px] text-ra-text-tertiary" data-testid="thread-attempt-header">
       <span className="text-[16px] font-medium text-ra-text">{data.step}</span>
@@ -147,7 +155,9 @@ function AttemptHeaderPart(props: DataMessagePartProps) {
 }
 
 function NotePart(props: DataMessagePartProps) {
-  const data = props.data as { text: string; taskId?: string; fold?: string };
+  const data = props.data as { text: string; taskId?: string; fold?: string; traceOnly?: boolean };
+  const { showTrace } = useContext(ThreadContext);
+  if (!showTrace && (data.traceOnly || data.fold)) return null;
   if (data.fold && data.taskId) return (
     <details className="my-1.5 text-[13px] text-ra-text-secondary">
       <summary className="w-fit cursor-pointer rounded py-1 hover:text-ra-text focus-visible:outline-2">
@@ -195,8 +205,8 @@ function FilesPart(props: DataMessagePartProps) {
   const add = data.files.reduce((sum, file) => sum + file.additions, 0);
   const del = data.files.reduce((sum, file) => sum + file.deletions, 0);
   return (
-    <details className="group my-2 rounded-xl border border-ra-border" data-testid="thread-files">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[13px] text-ra-text hover:bg-ra-light/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
+    <details className="group my-2" data-testid="thread-files">
+      <summary className="flex w-fit cursor-pointer list-none items-center gap-2 rounded py-1 text-[13px] text-ra-text-secondary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
         改了 {data.files.length} 个文件
         <span className="font-mono text-xs text-ra-status-running">+{add}</span>
         <span className="font-mono text-xs text-ra-status-error">−{del}</span>
@@ -218,6 +228,8 @@ function FilesPart(props: DataMessagePartProps) {
 /** The goal and its retry options, for parts that act on a step (the stop card's retry). */
 const ThreadContext = createContext<{
   goalId: string;
+  showTrace?: boolean;
+  compactResult?: boolean;
   retry?: PlatformRetryOptions;
   recovery?: ReactNode;
   hideStopCard?: boolean;
@@ -400,15 +412,17 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline, hideStopCard, observationFresh = false, observedAt, children }: PropsWithChildren<{
+export function GoalThread({ goal, timeline, savedResult, hideStopCard, observationFresh = false, observedAt, children }: PropsWithChildren<{
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
+  savedResult?: ReactNode;
   hideStopCard?: boolean;
   observationFresh?: boolean;
   observedAt?: number;
 }>) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
-  const [stageCollapsed, setStageCollapsed] = useState(false);
+  const [collapsed, setStageCollapsed] = useState<boolean>();
+  const stageCollapsed = collapsed ?? (goal.status !== "RUNNING" && goal.status !== "BLOCKED");
   const trackToggleRef = useRef<HTMLButtonElement>(null);
   const focusTrackToggle = useRef(false);
   const toggleTrack = (collapsed: boolean) => { focusTrackToggle.current = true; setStageCollapsed(collapsed); };
@@ -428,30 +442,36 @@ export function GoalThread({ goal, timeline, hideStopCard, observationFresh = fa
     onNew: async () => undefined,
   });
   return (
-    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
+    <ThreadContext.Provider value={{ goalId: goal.id, showTrace: !stageCollapsed,
+      compactResult: Boolean(savedResult && stageCollapsed && thread.steps.length === 1 && thread.steps[0].attempts.length === 1),
+      retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="goal-thread">
         {/* Live plan is outside the auto-scrolling transcript: new text must
             never scroll the real execution state out of view. */}
-        <div className="mx-auto w-full max-w-[980px] shrink-0 max-h-[min(70vh,650px)] overflow-y-auto px-4 pt-4 sm:px-6 custom-scrollbar"
+        <div className={cn("mx-auto max-h-[min(45vh,520px)] w-full shrink-0 overflow-y-auto px-4 sm:px-6 custom-scrollbar",
+          stageCollapsed ? "max-w-[808px]" : "max-w-[980px]")}
           data-testid="goal-execution-stage">
-          {stageCollapsed ? (
-            <><button type="button" aria-expanded={false} aria-controls="goal-track-content" ref={trackToggleRef} onClick={()=>toggleTrack(false)}
-              className="mb-2 flex w-full items-center gap-2 rounded-lg border border-ra-border bg-ra-light px-3 py-2 text-sm text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
-              <ChevronRight className="h-4 w-4" aria-hidden="true"/> 展开执行轨迹
-            </button><div id="goal-track-content" hidden /></>
-          ) : <div id="goal-track-content">
-            <GoalExecutionTrack steps={thread.steps} plan={goal.tasks} roles={roles} hasTimeline={Boolean(timeline)}
+          <div className="mx-auto flex max-w-[760px] flex-wrap items-start gap-3 pt-3">
+            {savedResult}
+            {stageCollapsed && <button type="button" aria-expanded={false} aria-controls="goal-track-content" ref={trackToggleRef} onClick={()=>toggleTrack(false)}
+              aria-label="展开执行轨迹"
+              className="flex min-h-9 items-center gap-1 rounded text-[13px] text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
+              <ChevronRight className="size-4" aria-hidden="true"/> 执行轨迹
+            </button>}
+          </div>
+          <div id="goal-track-content" hidden={stageCollapsed}>
+            {!stageCollapsed && <GoalExecutionTrack steps={thread.steps} plan={goal.tasks} roles={roles} hasTimeline={Boolean(timeline)}
               onCollapse={()=>toggleTrack(true)} collapseRef={trackToggleRef}
-              observationFresh={observationFresh} observedAt={observedAt} motionScope={goal.id} recoveringTaskId={goal.assistant_recovery?.task_id} />
-          </div>}
+              observationFresh={observationFresh} observedAt={observedAt} motionScope={goal.id} recoveringTaskId={goal.assistant_recovery?.task_id} />}
+          </div>
         </div>
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport className="relative min-h-0 flex-1 overflow-y-auto custom-scrollbar">
-            <div className="mx-auto w-full max-w-[980px] px-4 pb-8 pt-2 sm:px-6">
+            <div className="mx-auto w-full max-w-[808px] px-4 pb-8 pt-2 sm:px-6">
               {timeline?.landing && <LandingStatus landing={timeline.landing} />}
-              <details className="mb-7 rounded-lg border border-ra-border" data-testid="goal-panel-disclosure">
-                <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">步骤与改动详情</summary>
+              <details className="mb-4" data-testid="goal-panel-disclosure">
+                <summary className="w-fit cursor-pointer py-1 text-[13px] text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">步骤与改动详情</summary>
                 <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
               </details>
               <div className="mx-auto max-w-[760px]">

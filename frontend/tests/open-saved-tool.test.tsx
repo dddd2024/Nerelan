@@ -3,7 +3,7 @@ import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TasksPage } from "@/routes/tasks";
 import * as projectClient from "@/lib/project-client";
-import { ProjectLinks } from "@/components/project-links";
+import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { renderWithProviders } from "./test-utils";
 
 const tool = {
@@ -32,6 +32,21 @@ function host(read: () => Response | Promise<Response>, saved = current) {
   }));
   return calls;
 }
+
+it("keeps earlier work beyond 100 goals even when only its new draft is visible", () => {
+  const saved = { ...tool, hasWorkHistory: true };
+  const draft = { repository: tool.repository, status: "DRAFT", task_links: [] };
+  const page = [draft, ...Array.from({ length: 99 }, (_, i) => ({ repository: "other/" + i }))] as import("@/lib/platform-client").PlatformGoal[];
+  const { projects, remaining } = splitProjects(page, [saved]);
+  expect(projects).toEqual([saved]);
+  expect(remaining).toContain(draft);
+  expect(splitProjects([], [saved]).projects).toEqual([saved]);
+});
+
+it("does not promote a titled draft-only seed outside the page", () => {
+  const seed = { ...tool, hasWorkHistory: false };
+  expect(splitProjects([], [seed]).projects).toEqual([]);
+});
 
 it("opens the latest checked offline delivery on demand without dispatching or preloading", async () => {
   const user = userEvent.setup();

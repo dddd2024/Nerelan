@@ -15,6 +15,7 @@ export interface RegisteredProject {
   hasDeliveryCheck?: boolean;
   offlineApp?: boolean;
   appTitle?: string;
+  hasWorkHistory?: boolean;
 }
 
 export interface TrialRow {
@@ -148,7 +149,8 @@ export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
       repoDir: _text(entry.repo_dir),
       mode: _text(entry.mode),
       defaultBranch: _text(entry.default_branch),
-      ...(entry.validation_profile === "offline_html" && { offlineApp: true, appTitle: _text(entry.app_title) }),
+      ...(entry.validation_profile === "offline_html" && { offlineApp: true, appTitle: _text(entry.app_title),
+        hasWorkHistory: entry.has_work_history === true }),
       ...(typeof entry.validation_label === "string" && {
         validationLabel: entry.validation_label,
         hasDeliveryCheck: Boolean(entry.validation_profile || (Array.isArray(entry.validation_commands) && entry.validation_commands.length)),

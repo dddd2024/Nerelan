@@ -2,6 +2,7 @@ import {
   ArrowUp,
   ChevronDown,
   FilePenLine,
+  Keyboard,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
@@ -25,6 +26,7 @@ interface GoalComposerProps {
   /** One-line form for the composer docked under a goal thread. */
   compact?: boolean;
   assistantStatus?: DesktopAssistantStatus;
+  launchHold?: string;
   placeholder?: string;
   /** Changes when the Owner asks for a new goal: the text box takes focus. */
   focusKey?: unknown;
@@ -251,6 +253,7 @@ export function GoalComposer({
   renderSubmissionError,
   compact = false,
   assistantStatus,
+  launchHold,
   placeholder,
   focusKey,
 }: GoalComposerProps) {
@@ -490,7 +493,7 @@ export function GoalComposer({
 
   function selectFolder(repository: string) {
     // Do not release the marker if a reload would still restore the old target.
-    const saved = editDraft({ repository });
+    const saved = editDraft({ repository, newTool: false });
     folder.record(!saved);
   }
 
@@ -635,9 +638,52 @@ export function GoalComposer({
     if (clearSavedDraft(submitted.operationId) && saved) onSaved?.(saved);
   }
 
+  const showActions = showAssistants && !planOnly && !needsAssistant;
+  // A price warning or an unavailable binding must remain next to the selector.
+  const foldHelp = showActions && !activeModelGroup &&
+    (!draft.bindingRef || usableBindings.some(item => item.bindingId === draft.bindingRef));
+  const modelHelp = !compact && !(newTool && isOpenCode) && (
+    <p
+      id="goal-composer-selector-help"
+      data-testid="goal-composer-selector-help"
+      className={cn("px-3 pb-2 text-ra-text-tertiary [overflow-wrap:anywhere]",
+        showAssistants ? "text-xs" : "text-[11px]", "leading-4")}
+    >
+      {draft.teamMode
+        ? draft.executorKind === "deterministic_fixture"
+          ? "“默认”会自动选择执行方式与模型（多 Agent 分工）；当前模型选择器不可操作。"
+          : isOpenCode
+            ? "“默认”会自动选择执行方式与模型；选定模型后可继续选择对应供应商。"
+            : "“默认”会自动选择执行方式与模型（多 Agent 分工）。"
+        : draft.executorKind === "deterministic_fixture"
+          ? "确定性测试模式，不选择真实模型或供应商。"
+          : isOpenCode
+            ? activeModelGroup
+              ? (() => {
+                const provider = activeModelGroup.providers.find((option) => option.binding.bindingId === draft.bindingRef);
+                const current = provider ? formatProviderOptionLabel(provider) : "供应商未知";
+                return `当前：${activeModelGroup.label} · ${current}。模型列表的“免费”表示存在已确认免费的供应商；所选供应商以当前显示为准。供应商决定调用通道；“待确认免费”尚未核实，“未知”表示费用未确认，均不等于免费。`;
+              })()
+              : draft.bindingRef
+                ? `当前绑定不在可用列表：${draft.bindingRef}，模型和供应商状态未知。`
+                : "选定模型后可继续选择对应供应商。"
+            : draft.bindingRef
+              ? (() => {
+                const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
+                return current
+                  ? `当前指定模型：${bindingOptionLabel(current, true)}`
+                  : `当前绑定不在可用列表：${draft.bindingRef}，模型状态未知。`;
+              })()
+              : draft.executorKind === "claude_code"
+                ? "Claude Code 需要可用的模型绑定；请先选择模型。"
+                : "“默认”使用本地 Codex CLI 的默认模型。"}
+    </p>
+  );
+
   const form = (
     <form
-      className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
+      className={cn("border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent",
+        showAssistants ? "rounded-2xl" : "rounded-xl")}
       onSubmit={(event) => {
         event.preventDefault();
         void submit(onSubmit);
@@ -667,6 +713,7 @@ export function GoalComposer({
             event.preventDefault();
             if (ready && !draftRef.current.unconfirmedDesktopChoice) event.currentTarget.form?.requestSubmit();
           }}
+          aria-keyshortcuts={saveDraft ? "Control+S Enter Shift+Enter" : "Enter Shift+Enter"}
           placeholder={placeholder ?? (newTool ? "想做什么工具？写下它要处理的内容和你想看到的结果…"
             : showAssistants ? "描述想改的地方，以及怎样才算做好…" : "让 Nerelan 做点什么…")}
           rows={compact ? 1 : showAssistants ? 4 : 2}
@@ -675,6 +722,13 @@ export function GoalComposer({
         />
 
       </div>
+      {!compact && (projectsQuery.canChooseLocal || newTool) && (
+        <ProjectTarget repository={draft.repository} projects={registeredLocalProjects}
+          offline={newTool} canCreate={canCreate} disabled={busy || selecting}
+          picking={picker.isPending} onPick={pickProject}
+          onMode={next => { picker.reset(); editDraft({ newTool: next }); }}
+          onSelect={repository => { picker.reset(); selectFolder(repository); }} />
+      )}
       <div className="flex flex-wrap items-center gap-2 border-t border-ra-border/60 px-3 py-2.5">
         {showAssistants && (
           <DesktopAssistants inline
@@ -854,7 +908,7 @@ export function GoalComposer({
               blockedReason ?? (showAssistants && !planOnly
                 ? draft.teamMode
                   ? "保存需求并查看计划"
-                  : "直接创建并启动单任务"
+                  : "直接创建并启动单任务，会使用所选账号的额度"
                 : "创建并审阅目标")
             }
             className={cn(
@@ -874,43 +928,7 @@ export function GoalComposer({
         </div>
       </div>
 
-      {!compact && !(newTool && isOpenCode) && (
-        <p
-          id="goal-composer-selector-help"
-          data-testid="goal-composer-selector-help"
-          className={cn("px-3 pb-2 text-ra-text-tertiary [overflow-wrap:anywhere]",
-            showAssistants ? "text-xs" : "text-[11px]", "leading-4")}
-        >
-          {draft.teamMode
-            ? draft.executorKind === "deterministic_fixture"
-              ? "“默认”会自动选择执行方式与模型（多 Agent 分工）；当前模型选择器不可操作。"
-              : isOpenCode
-                ? "“默认”会自动选择执行方式与模型；选定模型后可继续选择对应供应商。"
-                : "“默认”会自动选择执行方式与模型（多 Agent 分工）。"
-            : draft.executorKind === "deterministic_fixture"
-              ? "确定性测试模式，不选择真实模型或供应商。"
-              : isOpenCode
-                ? activeModelGroup
-                  ? (() => {
-                    const provider = activeModelGroup.providers.find((option) => option.binding.bindingId === draft.bindingRef);
-                    const current = provider ? formatProviderOptionLabel(provider) : "供应商未知";
-                    return `当前：${activeModelGroup.label} · ${current}。模型列表的“免费”表示存在已确认免费的供应商；所选供应商以当前显示为准。供应商决定调用通道；“待确认免费”尚未核实，“未知”表示费用未确认，均不等于免费。`;
-                  })()
-                  : draft.bindingRef
-                    ? `当前绑定不在可用列表：${draft.bindingRef}，模型和供应商状态未知。`
-                    : "选定模型后可继续选择对应供应商。"
-                : draft.bindingRef
-                  ? (() => {
-                    const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
-                    return current
-                      ? `当前指定模型：${bindingOptionLabel(current, true)}`
-                      : `当前绑定不在可用列表：${draft.bindingRef}，模型状态未知。`;
-                  })()
-                  : draft.executorKind === "claude_code"
-                    ? "Claude Code 需要可用的模型绑定；请先选择模型。"
-                    : "“默认”使用本地 Codex CLI 的默认模型。"}
-        </p>
-      )}
+      {!foldHelp && modelHelp}
       {showAssistants && !newTool && selectedLocalProject?.mode === "directory" && (
         <p data-testid="non-git-directory-notice" className="px-3 pb-2 text-xs text-ra-text-tertiary">
           当前为普通文件夹（未启用 Git），不会向原目录写入 .git；Git 草稿与回滚功能需先启用 Git。
@@ -936,6 +954,9 @@ export function GoalComposer({
         <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">
           无模型演练可以保存草稿、生成和审阅计划，但不能启动运行。
         </p>
+      )}
+      {saving && !storing && !draft.teamMode && showActions && launchHold && (
+        <p role="status" className="px-3 pb-2 text-sm text-ra-status-warning">{launchHold}</p>
       )}
       {blockedReason ? (
         <p
@@ -978,20 +999,18 @@ export function GoalComposer({
   );
 
   return <>
-    {!compact && (projectsQuery.canChooseLocal || newTool) && (
-      <div className="mb-2">
-        <ProjectTarget repository={draft.repository} projects={registeredLocalProjects}
-          offline={newTool} canCreate={canCreate} disabled={busy || selecting}
-          picking={picker.isPending} onPick={pickProject}
-          onMode={next => { picker.reset(); editDraft({ newTool: next }); }}
-          onSelect={repository => { picker.reset(); selectFolder(repository); }} />
-      </div>
-    )}
     {form}
-    {showAssistants && !planOnly && !needsAssistant && (
-      <div className="mt-3 flex flex-wrap justify-between gap-2 px-1 text-[13px] text-ra-text-secondary">
-        <span>{draft.teamMode ? "下一步先查看计划" : saveDraft ? "存草稿不执行，开始后会使用所选账号的额度" : "开始后会使用所选账号的额度"}</span>
-        <span className="text-ra-text-tertiary">{saveDraft && "Ctrl + S 存草稿 · "}Enter {draft.teamMode ? "继续" : "开始"} · Shift + Enter 换行</span>
+    {showActions && (
+      <div className="mt-1 px-1 text-xs leading-5 text-ra-text-secondary">
+        <details>
+          <summary aria-label="快捷键和模型说明" title="快捷键和模型说明"
+            className="ml-auto flex min-h-7 w-8 cursor-pointer list-none items-center justify-center rounded-md text-ra-text-tertiary hover:bg-ra-tertiary focus-visible:outline-2 [&::-webkit-details-marker]:hidden">
+            <Keyboard aria-hidden className="size-4" />
+          </summary>
+          <p className="px-3 pb-1">{newTool && "将创建独立项目。"}{draft.teamMode ? "下一步先查看计划" : saveDraft ? "存草稿不执行，开始会使用所选账号的额度" : "开始会使用所选账号的额度"}</p>
+          <p className="px-3 pb-1">{saveDraft && "Ctrl + S 存草稿 · "}Enter {draft.teamMode ? "继续" : "开始"} · Shift + Enter 换行</p>
+          {foldHelp && modelHelp}
+        </details>
       </div>
     )}
     {submissionError?.operationId === draft.operationId && renderSubmissionError?.(submissionError.error)}

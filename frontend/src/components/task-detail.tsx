@@ -1,7 +1,7 @@
 import { normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { FunctionalValidationView } from "@/components/functional-validation";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import {
   Activity,
   BarChart2,
@@ -30,9 +30,10 @@ import { PermissionsPanel } from "@/components/permissions-panel";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { usePublishTask } from "@/hooks/use-task";
+import { taskDiskHoldLine } from "@/lib/disk-status";
 import { cn } from "@/lib/cn";
 import { displayObjective, displayTitle } from "@/lib/display-title";
-import { taskActionCopy, taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
+import { waitingForDispatch, taskActionCopy, taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
 import { runtimeTitle } from "@/lib/runtime-labels";
 import { taskProjectHref, taskProjectName } from "@/lib/task-project";
 import {
@@ -106,8 +107,9 @@ function renderWorkspacePane(
 /** Centered, output-first workspace adapted from #2077's tabbed work thread.
  * Mount only the selected panel: file previews remain on demand.
  */
-function DesktopWorkThread({ task, policy, summary }: {
+function DesktopWorkThread({ task, policy, summary, initialPane }: {
   task: Task;
+  initialPane: MobilePane;
   policy: ReturnType<typeof profileToPolicy>;
   summary: ReactNode;
 }) {
@@ -117,7 +119,7 @@ function DesktopWorkThread({ task, policy, summary }: {
   ];
   // Remember file choices per task while still unmounting previews on tab changes.
   const [view, onViewChange] = useState<ChangesView>({ filter: "", open: {} });
-  const [active, setActive] = useState<MobilePane>("activity");
+  const [active, setActive] = useState<MobilePane>(initialPane);
   const tabsRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const offsets = useRef<Partial<Record<MobilePane, number>>>({});
@@ -172,7 +174,10 @@ function DesktopWorkThread({ task, policy, summary }: {
 }
 
 export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps) {
-  const [mobilePane, setMobilePane] = useState<MobilePane>("activity");
+  const { state: entry } = useLocation();
+  const initialPane = task && entry?.changesFor === task.id ? "changes" : "activity";
+  const [selectedPane, setMobilePane] = useState<MobilePane>();
+  const mobilePane = selectedPane ?? initialPane;
   const [customEditorOpen, setCustomEditorOpen] = useState(false);
   const [editorPolicy, setEditorPolicy] = useState<PolicyContract | null>(null);
 
@@ -209,9 +214,13 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   }
 
   const stop = rawStop(displayTask);
+  const queued = waitingForDispatch(displayTask);
+  const diskWait = queued
+    && platformStatus.isSuccess && !platformStatus.isPaused
+    ? taskDiskHoldLine(platformStatus.data.coordinator?.disk, [displayTask.id]) : "";
   const state = stop
     ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
-    : runStateStyle(displayTask.state);
+    : { ...runStateStyle(displayTask.state), ...(queued && { label: "排队中" }) };
   const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
@@ -247,7 +256,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const savedVersion = awaitingReview && saved && !displayTask.draftPr && saved.goalId === displayTask.goalId
     && displayTask.savedCommit === saved.commitSha && displayTask.testStatus !== "FAIL"
     ? saved.commitSha : undefined;
-  const stateDotColor = savedVersion ? "bg-ra-status-success" : awaitingReview ? "bg-ra-status-warning" : state.dot;
+  const stateDotColor = awaitingReview ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);
   const checkAssistant = displayTask.hasLocalDraft || nextAction === "Check assistant";
   const goalHref = displayTask.goalId
@@ -346,7 +355,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             </p>
           </details>
         ) : null}
-      <dl
+      {!diskWait && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
         className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs"
         data-testid="task-level-one-meta"
       >
@@ -369,7 +378,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           <dt className="text-ra-text-tertiary">验证：</dt>
           <dd className="text-ra-text-secondary">{trialSummary ?? prVerification ?? testStatusLabel(displayTask.testStatus)}</dd>
         </div>
-      </dl>
+      </dl>}
 
       <details className="group text-xs" data-testid="task-diagnostics">
         <summary
@@ -387,6 +396,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           诊断信息
         </summary>
         <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+          {savedVersion && <Meta label="本机已保存" value={savedVersion} />}
           {offlineApp && <Meta label="起始版本" value={displayTask.branch} />}
           <Meta label="执行器" value={displayTask.executor ?? "—"} />
           <Meta label="授权" value={authorityStatusLabel(displayTask.authorityStatus)} />
@@ -410,7 +420,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </details>
 
       {displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
-        && trialSummary) && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
+        && trialSummary) && !((checkAssistant || queued) && displayTask.functionalValidation.status === "UNVERIFIED")
         && (stale ? <details className="text-sm">
           <summary className="cursor-pointer">旧版本测试</summary>
           {validation}
@@ -446,13 +456,6 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="group relative flex-shrink-0" hidden={Boolean(savedVersion)}>
-            <div
-              className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
-              aria-label={state.label}
-              title={stop ?? runtimeTitle(displayTask.state)}
-            />
-          </div>
           <div className="flex items-center gap-2 min-w-0">
             <Link
               to="/tasks"
@@ -478,15 +481,11 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {savedVersion ? (
-            <Badge className="border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success" dot={stateDotColor}>
-              <span title={savedVersion}>本机已保存 · {savedVersion.slice(0, 8)}</span>
-            </Badge>
-          ) :
-          <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
-            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
-          </Badge>
-          }
+          {!savedVersion &&
+            <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)}>
+              <span role="img" aria-label={state.label} className={cn("h-1.5 w-1.5 rounded-full", stateDotColor)} />
+              <span title={queued ? state.label : stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
+            </Badge>}
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
           </Badge>
@@ -518,6 +517,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <h1 title={displayTitle(displayTask.title, 300)} className={cn("text-[20px] font-medium leading-7 text-ra-text", isDesktop ? "break-words" : "truncate")}>
           {displayTitle(displayTask.title)}
         </h1>
+        {diskWait && <p role="status" data-testid="disk-status" className="mt-2 text-sm text-ra-status-warning">{diskWait}</p>}
         {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
           <p className="mt-2 text-sm text-ra-text-secondary">
             {taskReviewNotice()}
@@ -586,7 +586,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </header>
 
       {isDesktop ? (
-        <DesktopWorkThread key={displayTask.id} task={displayTask} policy={policy} summary={threadSummary} />
+        <DesktopWorkThread key={displayTask.id} task={displayTask} policy={policy} summary={threadSummary} initialPane={initialPane} />
       ) : (
         <div className="flex flex-col flex-1 overflow-hidden">
           <div

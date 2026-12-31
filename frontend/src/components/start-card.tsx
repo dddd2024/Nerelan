@@ -1,4 +1,6 @@
 import { projectVersionsKey } from "@/lib/project-client";
+import { usePlatformStatus } from "@/hooks/use-platform";
+import { diskHoldLine } from "@/lib/disk-status";
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -139,6 +141,8 @@ export function StartCard({ goal, localFolder }: StartProps) {
 }
 
 function PlanStart({ goal, localFolder }: StartProps) {
+  const platform = usePlatformStatus();
+  const launchHold = diskHoldLine(platform.isSuccess && !platform.isPaused ? platform.data.coordinator?.disk : null);
   const [preset, setPreset] = useState("");
   const [concurrency, setConcurrency] = useState<number | null>(null);
   const [separateRun, setSeparateRun] = useState(false);
@@ -419,6 +423,9 @@ function PlanStart({ goal, localFolder }: StartProps) {
         <p role="alert" data-testid="start-error" className="mt-3 text-sm text-ra-status-error">{(start.error as Error).message}</p>
       ) : null}
 
+      {launchHold && (canStart || start.isPending) && (
+        <p role="status" className="mt-3 text-sm text-ra-status-warning">{launchHold}</p>
+      )}
       {terminal && card ? (
         <div data-testid="start-terminal" className="mt-3 text-xs text-ra-text-secondary">
           <p>设置里打开了严格确认：请在主机终端运行下面的命令，并输入它显示的确认码。</p>

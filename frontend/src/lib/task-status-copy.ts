@@ -1,5 +1,12 @@
+import type { Task } from "@/types";
 import { taskCopy, uiLocale, type UiLocale } from "@/lib/ui-locale";
 import { runtimeExplanation } from "@/lib/runtime-labels";
+
+/** The desktop maps a dispatch queue and a human decision to the same coarse state. */
+export function waitingForDispatch(task: Task) {
+  return task.backendStatus === "QUEUED" && task.state === "WAITING_FOR_OWNER" &&
+    !task.blocker && !task.failureClassification && !task.savedCommit;
+}
 
 /** Short user-facing copy over machine status; original identifiers remain in diagnostics. */
 // The host's next-action sentences (task_service._map_task_to_frontend), in the Owner's words.

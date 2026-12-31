@@ -19,3 +19,13 @@ export function diskHoldLine(disk: Disk): string {
   const below = disk.free_gb !== null && disk.free_gb < disk.floor_gb ? `，低于下限 ${gb(disk.floor_gb)}` : "";
   return `磁盘空间不足，暂停启动新任务${waiting} · ${free}${below}。正在运行的任务继续；空间恢复到 ${gb(disk.resume_gb)} 后自动继续，不消耗重试次数。`;
 }
+
+/** A host-wide hold is not evidence that a particular task is waiting. */
+export function taskDiskHoldLine(disk: Disk, queued: string[]): string {
+  if (!disk?.hold || !queued.length) return "";
+  const known = disk.waiting_task_ids ?? [];
+  if (queued.some(id => known.includes(id))) return diskHoldLine(disk);
+  return disk.waiting_task_count > known.length
+    ? "磁盘空间不足，部分任务暂停启动。等待名单不完整，无法确认当前任务是否受影响。释放空间至 " + gb(disk.resume_gb) + " 后自动恢复。"
+    : "";
+}

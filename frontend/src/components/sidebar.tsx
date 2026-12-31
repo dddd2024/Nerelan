@@ -15,12 +15,12 @@ import {
 } from "lucide-react";
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import { DailyVersion } from "@/components/daily-version";
+import { UnattendedStatus } from "@/components/unattended-status";
 import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { useAccountPool, useGoals, usePlatformStatus } from "@/hooks/use-platform";
-import type { DiskState, PlatformGoal } from "@/lib/platform-client";
+import type { PlatformGoal } from "@/lib/platform-client";
 import { NerelanMark, NerelanWordmark } from "@/components/brand-logo";
 import { cn } from "@/lib/cn";
-import { diskHoldLine } from "@/lib/disk-status";
 import { isCredentialError } from "@/lib/http-errors";
 import { GOAL_TONE_DOT, goalLink, goalState, goalTitle } from "@/lib/goal-view";
 import { isPrimaryShortcut, shortcutLabel } from "@/lib/shortcuts";
@@ -105,12 +105,11 @@ const MENU_ROUTES = [
 ] as const;
 
 /** One label for the host state; an error never reads as a healthy green dot. */
-function hostStatus(coordinator: { enabled: boolean; last_error: string; disk?: DiskState | null } | undefined, failed: boolean, error?: unknown) {
+function hostStatus(coordinator: { enabled: boolean; last_error: string } | undefined, failed: boolean, error?: unknown) {
   if (failed && isCredentialError((error as { status?: number } | null)?.status)) {
     return { tone: "error", label: "请在启动器窗口中使用" } as const;
   }
   if (failed) return { tone: "error", label: coordinator ? "状态待刷新" : "服务未连接" } as const;
-  if (coordinator?.disk?.hold) return { tone: "warning", label: "磁盘空间不足" } as const;
   if (coordinator?.last_error) return { tone: "warning", label: "协调器需要处理" } as const;
   return coordinator?.enabled
     ? ({ tone: "ok", label: "协调器在线" } as const)
@@ -145,7 +144,7 @@ function SidebarAction({
           ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
           : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
       )}
-      title={text}
+      title={hint ? `${text} (${hint})` : text}
     >
       {collapsed ? (
         <SidebarCollapsedIconSlot active={active}>{icon}</SidebarCollapsedIconSlot>
@@ -153,9 +152,6 @@ function SidebarAction({
         <>
           <span className={SIDEBAR_ICON_SLOT_CLASS}>{icon}</span>
           <span className={cn(sidebarNavLabelClassName(false), "flex-1 text-left")}>{text}</span>
-          {hint ? (
-            <kbd className="shrink-0 font-sans text-[10px] text-ra-text-tertiary">{hint}</kbd>
-          ) : null}
         </>
       )}
     </button>
@@ -220,7 +216,8 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", toggle);
   }, []);
 
-  const { data: catalog } = useRegisteredProjects();
+  const { data: catalog, canChooseLocal } = useRegisteredProjects();
+  const desktopHome = canChooseLocal && location.pathname === "/" && !new URLSearchParams(location.search).get("goal");
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -345,8 +342,8 @@ export function Sidebar({
         首页
       </Link>
 
-      <ProjectLinks projects={projects} compact />
-      {(!projects.length || recent.length > 0 || isError) && <section aria-label="最近目标">
+      {!desktopHome && <ProjectLinks projects={projects} compact />}
+      {!desktopHome && (!projects.length || recent.length > 0 || isError) && <section aria-label="最近目标">
         <SectionLabel testId="sidebar-section-recent">最近目标</SectionLabel>
         {isError && (
           <p role="alert" className="px-2.5 py-1 text-[11px] text-ra-text-secondary">
@@ -401,12 +398,13 @@ export function Sidebar({
   const footer = (
     <>
       <DailyVersion host={platformQuery.data?.daily} unavailable={platformQuery.isError} collapsed={collapsed} />
-      {!collapsed && (platformQuery.data || platformQuery.isError) && host.tone !== "ok" ? (
+      {!collapsed && (platformQuery.data || platformQuery.isError) && host.tone !== "ok" &&
+        (!desktopHome || platformQuery.isError || platformQuery.data?.coordinator.last_error) ? (
         <div
           data-testid="sidebar-host-status"
           data-tone={host.tone}
           className="flex min-h-[30px] items-center gap-2 px-2.5 text-[11px] text-ra-text-tertiary"
-          title={diskHoldLine(platformQuery.data?.coordinator.disk) || platformQuery.data?.coordinator.last_error || undefined}
+          title={platformQuery.data?.coordinator.last_error || undefined}
         >
           <span
             aria-hidden="true"
@@ -457,7 +455,8 @@ export function Sidebar({
             />
           )}
         </summary>
-        <nav aria-label="更多" className="absolute bottom-full left-0 z-20 mb-1 w-52 rounded-xl border border-ra-border bg-ra-base p-1 shadow-[var(--ra-shadow-2)]">
+        <nav aria-label="更多" className="absolute bottom-full left-0 z-20 mb-1 max-h-[70vh] w-52 overflow-y-auto rounded-xl border border-ra-border bg-ra-base p-1 shadow-[var(--ra-shadow-2)]">
+          {menuOpen && platformQuery.data && <UnattendedStatus status={platformQuery.data} quietWhenRunning />}
           {MENU_ROUTES.map((item) => {
             const Icon = item.icon;
             return (

@@ -192,7 +192,7 @@ it("saves an offline desktop request and reopens it from home without starting e
   );
   const user = userEvent.setup();
   const first = open();
-  await user.click(await screen.findByRole("button", { name: "新建离线工具" }));
+  await user.selectOptions(await screen.findByLabelText("切换已有项目"), "");
   const save = await screen.findByRole("button", { name: "存草稿" });
   expect(save).toBeDisabled();
   await user.type(screen.getByLabelText("描述最终目标"), "对比两份本机清单");
