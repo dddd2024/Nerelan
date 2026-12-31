@@ -8,6 +8,7 @@ import { TaskInbox } from "@/components/task-inbox";
 import { UnattendedStatus } from "@/components/unattended-status";
 import { diskFreeLine, diskHoldLine, taskDiskHoldLine } from "@/lib/disk-status";
 import type { DiskState, PlatformStatus } from "@/lib/platform-client";
+import { waitingForDispatch } from "@/lib/task-status-copy";
 import type { Task } from "@/types";
 
 const now = Date.parse("2026-11-24T12:00:00Z");
@@ -78,8 +79,17 @@ describe("disk status", () => {
     const view = render(inbox(taskDiskHoldLine(held, [task.id])));
     expect(screen.getByTestId("section-queued")).toHaveTextContent("磁盘空间不足，暂停启动新任务");
     view.rerender(inbox(""));
-    expect(screen.getByTestId("section-queued")).toHaveTextContent("执行窗口开启后会自动派发");
+    expect(screen.getByTestId("section-queued")).toHaveTextContent("等待系统安排，开始时间未定");
   });
+});
+
+it("requires positive dispatch evidence and respects a newer terminal status", () => {
+  const owner = { state: "WAITING_FOR_OWNER" } as Task;
+  expect(waitingForDispatch(owner)).toBe(false);
+  expect(waitingForDispatch({ ...owner, backendStatus: "QUEUED" })).toBe(true);
+  expect(waitingForDispatch({ ...owner, nextAction: "Waiting for executor dispatch" })).toBe(true);
+  expect(waitingForDispatch({ ...owner, state: "QUEUED", backendStatus: "CANCELLED" })).toBe(false);
+  expect(waitingForDispatch({ ...owner, state: "NOT_DISPATCHED", backendStatus: "QUEUED" })).toBe(false);
 });
 
 it("distinguishes a 51st possible wait from a confirmed wait and clears upon recovery", () => {
@@ -92,13 +102,17 @@ it("distinguishes a 51st possible wait from a confirmed wait and clears upon rec
   expect(taskDiskHoldLine(full, [])).toBe("");
 });
 
-it.each(["/tasks", "/tasks/a"])("shows one confirmed wait without requesting approval on %s", async route => {
+it.each([
+  ["/tasks", false], ["/tasks/a", false], ["/tasks", true], ["/tasks/a", true],
+] as const)("shows one confirmed wait on %s with previous quota refusal %s", async (route, quota) => {
   vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
   vi.stubGlobal("fetch", async (url: string) => {
     const path = new URL(url).pathname;
     if (path === "/api/platform/status") return Response.json(status(held, false));
     const task = { id: "a", status: "QUEUED", frontend_task: {
-      id: "a", title: "准备清单", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch",
+      id: "a", title: "准备清单", state: "WAITING_FOR_OWNER",
+      blocker: quota ? "dispatch_quota_wait" : "",
+      nextAction: quota ? "Check quota before dispatch" : "Waiting for executor dispatch",
     } };
     if (path === "/api/tasks/a") return Response.json(task);
     if (path === "/api/tasks") return Response.json({ tasks: [task] });
@@ -109,6 +123,7 @@ it.each(["/tasks", "/tasks/a"])("shows one confirmed wait without requesting app
       renderWithProviders(<TasksPage />, { initialEntries: [route] });
       const section = await screen.findByTestId("section-queued");
       expect(await screen.findByText(/磁盘空间不足/)).toHaveTextContent(diskHoldLine(held));
+      if (quota) expect(section).toHaveTextContent("上次额度检查未通过");
       expect(section).not.toHaveTextContent("等待 Owner");
       expect(section).toHaveTextContent("排队中");
       return;
@@ -116,6 +131,7 @@ it.each(["/tasks", "/tasks/a"])("shows one confirmed wait without requesting app
     renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
       { initialEntries: ["/tasks/a"] });
     expect(await screen.findByTestId("disk-status")).toHaveTextContent(diskHoldLine(held));
+    if (quota) expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("上次额度检查未通过");
     expect(screen.getAllByText(/磁盘空间不足/)).toHaveLength(1);
     expect(screen.getByTestId("task-detail-header")).toHaveTextContent("排队中");
     expect(screen.getByTestId("task-detail-header")).not.toHaveTextContent("等待 Owner");

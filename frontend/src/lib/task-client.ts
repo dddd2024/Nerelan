@@ -1,5 +1,6 @@
 import type { ActivityEvent, Task, TestStatus } from "@/types";
 import { normalizeActivityEventType } from "@/lib/task-labels";
+import { runDisplayState } from "@/lib/format";
 import { CLIENT_CREDENTIAL_MISSING, isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 export type ExecutorKind = "deterministic_fixture" | "opencode" | "codex" | "claude_code";
@@ -252,13 +253,17 @@ function draftCapture(raw: Record<string, unknown>, nested: Record<string, unkno
   return receipt.state === expected ? expected : "unknown";
 }
 
-// A quota hold can outlast a normal execution. Only refresh the visible view.
-export const QUOTA_WAIT_REFRESH_MS = 15_000;
+// A queue or quota wait can outlast an execution. Refresh visible waits slowly.
+export const WAITING_TASK_REFRESH_MS = 15_000;
 
 // Keep both task hooks in sync with the host's display states.
 const TASK_STATES: Record<Task["state"], true> = {
   READY_FOR_HUMAN: true,
   RUNNING: true,
+  QUEUED: true,
+  NOT_DISPATCHED: true,
+  INTERRUPTED: true,
+  CANCELLED: true,
   QUOTA_WAIT: true,
   BLOCKED_EXTERNAL: true,
   REWORK_REQUIRED: true,
@@ -266,9 +271,13 @@ const TASK_STATES: Record<Task["state"], true> = {
   WAITING_FOR_OWNER: true,
 };
 
-export function normalizeTaskState(value: unknown): Task["state"] {
-  return typeof value === "string" && Object.hasOwn(TASK_STATES, value)
-    ? value as Task["state"] : "WAITING_FOR_OWNER";
+export function normalizeTaskState(value: unknown, backendStatus?: unknown, blocker?: unknown): Task["state"] {
+  const display = runDisplayState({
+    state: typeof value === "string" ? value : "",
+    status: typeof backendStatus === "string" ? backendStatus : undefined,
+    dispatch_wait: blocker,
+  });
+  return Object.hasOwn(TASK_STATES, display) ? display as Task["state"] : "WAITING_FOR_OWNER";
 }
 
 function _normalizeTask(raw: Record<string, unknown>) {
@@ -282,6 +291,11 @@ function _normalizeTask(raw: Record<string, unknown>) {
   // Older hosts projected a quota pause as Owner attention and placed
   // checkpoint JSON in the blocker. Require the explicit backend status.
   const legacyPause = raw.status === "QUOTA_WAIT" && source.state !== "QUOTA_WAIT";
+  let nextAction = legacyPause ? "Check available quota before continuing" : (source.nextAction as string | undefined) ?? "";
+  if (nextAction === "Waiting for executor dispatch") {
+    if (raw.status === "INTERRUPTED") nextAction = "Check run history for recovery options";
+    if (raw.status === "CANCELLED") nextAction = "";
+  }
   const state = legacyPause ? "QUOTA_WAIT" : source.state ?? raw.status ?? "WAITING_FOR_OWNER";
   const title = String(source.title ?? raw.title ?? "");
   const id = String(source.id ?? raw.id ?? "");
@@ -312,7 +326,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
     ),
     updatedAt: String(source.updatedAt ?? raw.updated_at ?? ""),
     blocker: legacyPause ? "quota_paused" : (source.blocker as string | undefined) ?? "",
-    nextAction: legacyPause ? "Check available quota before continuing" : (source.nextAction as string | undefined) ?? "",
+    nextAction,
     permissionProfile: permissionProfile as
       | "ASK_FOR_APPROVAL"
       | "CONTROLLER_REVIEW"

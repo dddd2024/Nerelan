@@ -112,10 +112,21 @@ it.each([["INTERRUPTED", "已中断"], ["CANCELLED", "已取消"]])("unmounts an
   if (status === "INTERRUPTED") Object.assign(data.frontend_task, { state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch" });
   expect(await screen.findByLabelText(label, {}, { timeout: 4500 })).toHaveClass("bg-ra-status-stopped");
   expect(screen.getByTestId("changes-file-first.txt")).toBeDisabled();
-  expect(document.body).not.toHaveTextContent(/snapshot|排队中|终态失败|停下了：无/);
+  expect(document.body).not.toHaveTextContent(/snapshot|排队中|终态失败|停下了：无|换模型新开/);
   expect(calls.filter(x => x.includes("changes/"))).toEqual(["GET /api/tasks/t/changes/0"]);
   expect(calls.every(x => x.startsWith("GET "))).toBe(true);
 }, 7000);
+
+it("uses the host queue status in the detail label and tooltip", async () => {
+  const data = detail("QUEUED", []);
+  Object.assign(data.frontend_task, { state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch" });
+  await open(data);
+  const header = screen.getByTestId("task-detail-header");
+  expect(header).toHaveTextContent("排队中");
+  expect(header).not.toHaveTextContent("等待 Owner");
+  expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("排队中，正在等待安排任务");
+  expect(within(header).getByLabelText("排队中").getAttribute("title")).toContain("QUEUED");
+});
 
 it("keeps the normal completed list without a native capture receipt", async () => {
   await open(detail("READY_FOR_REVIEW"));

@@ -668,6 +668,7 @@ export interface PlatformRunValidation {
 
 export interface PlatformAgentRun {
   task_id: string;
+  dispatch_wait?: "quota_capacity" | "dispatch_goal_ended" | "dispatch_goal_blocked" | "dispatch_window_inactive";
   title: string;
   repository: string;
   status: string;
