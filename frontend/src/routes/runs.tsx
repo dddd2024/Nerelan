@@ -363,7 +363,6 @@ function RunCancelControl({
       <h3 id={`run-control-heading-${taskId}`} className="text-xs font-semibold uppercase tracking-wide text-ra-text-tertiary">运行控制</h3>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 text-xs text-ra-text-secondary">
-          <p>取消排队任务</p>
           <p id={`run-cancel-help-${taskId}`} data-testid={`run-cancel-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
         </div>
         <button
@@ -543,7 +542,7 @@ function RunResumeControl({
   );
 }
 
-function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
+function RunDetail({ run, open, selected }: { run: PlatformAgentRun; open: boolean; selected: boolean }) {
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const [cancelError, setCancelError] = useState("");
@@ -723,7 +722,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
             />
           </div>}
           <div className="mt-5">
-            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} filesLoaded={Array.isArray(detailQuery.data?.changed_files)} />
+            <RunDetailContent selected={selected} run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} filesLoaded={Array.isArray(detailQuery.data?.changed_files)} />
           </div>
         </>
       )}
@@ -735,7 +734,7 @@ function inactiveDispatch(run: PlatformAgentRun) {
   return (run.status === "QUEUED" || run.status === "INTERRUPTED") && dispatchInactive(run.dispatch_wait);
 }
 
-function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; filesLoaded: boolean }) {
+function RunDetailContent({ run, filesLoaded, selected }: { run: PlatformAgentRunDetail; filesLoaded: boolean; selected: boolean }) {
   const [activityExpanded, setActivityExpanded] = useState(false);
   const recentEvents = run.activity ?? run.events ?? [];
   const availableEvents = run.events ?? [];
@@ -759,20 +758,19 @@ function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; f
     ? "未读取到可展示的文件清单"
     : "未记录到可展示的文件变更";
 
-  return (
+  const history = (
     <div className="space-y-5">
-      <section aria-labelledby={`run-overview-heading-${run.task_id}`} data-testid={`run-overview-${run.task_id}`}>
-        <h3 id={`run-overview-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">运行概览</h3>
-        <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+      <div>
+        {selected && runHasNonemptyTitle(run) && <p className="break-all font-mono text-xs text-ra-text-tertiary">ID {runTaskId(run)}</p>}
+        <p className="mt-2 break-all text-xs text-ra-text-secondary">{run.repository} · {run.executor_kind}</p>
+        <dl aria-label="执行信息" className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
           <div><dt className="text-ra-text-tertiary">当前阶段</dt><dd className="mt-1 text-ra-text-secondary">{executionStageLabel(run.stage)}</dd></div>
           {!inactiveDispatch(run) && <div><dt className="text-ra-text-tertiary">活跃状态</dt><dd className="mt-1"><span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))}>{livenessLabel(livenessKey(run.liveness))}</span></dd></div>}
           <div><dt className="text-ra-text-tertiary">当前 Agent</dt><dd className="mt-1 inline-flex items-center gap-1.5 text-ra-text-secondary"><UserRound className="h-3.5 w-3.5" aria-hidden="true" />{agentLabel(currentAgent)}</dd></div>
           <div><dt className="text-ra-text-tertiary">最近活动</dt><dd className="mt-1 inline-flex items-center gap-1.5 text-ra-text-secondary"><Clock3 className="h-3.5 w-3.5" aria-hidden="true" />{lastActivityAt(run) ? relativeTime(lastActivityAt(run)) : "未知"}</dd></div>
         </dl>
         {agents.length > 0 ? <div className="mt-3 flex flex-wrap gap-2 text-xs text-ra-text-tertiary" data-testid={`run-agents-${run.task_id}`}>{agents.map((agent) => <span key={`${agent.agent_id}:${agent.role}`} className="rounded-full border border-ra-border px-2 py-1">{agentLabel(agent)} · {agent.role || "role unknown"}</span>)}</div> : null}
-        {run.validation?.functional || run.validation?.command_id === "approved_functional_checks" ? <FunctionalValidationView evidence={run.validation.functional} executor={run.executor_kind} /> : null}
-        {run.validation && !run.validation.functional && run.validation.command_id !== "approved_functional_checks" ? <p className="mt-3 text-xs text-ra-text-secondary" data-testid={`run-validation-${run.task_id}`}>验证：<span className="font-mono">{run.validation.command_id}</span> · <span title={runtimeTitle(run.validation.status)}>{runtimeMessage(run.validation.status).label}</span>{run.validation.summary ? ` · ${run.validation.summary}` : ""}</p> : null}
-      </section>
+      </div>
 
       <section aria-labelledby={`run-activity-heading-${run.task_id}`} data-testid={`run-activity-section-${run.task_id}`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -810,13 +808,32 @@ function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; f
       </section>
     </div>
   );
+  return (
+    <section aria-label="运行概览" data-testid={`run-overview-${run.task_id}`}>
+      {run.validation?.functional || run.validation?.command_id === "approved_functional_checks" ? <FunctionalValidationView evidence={run.validation.functional} executor={run.executor_kind} /> : null}
+      {run.validation && !run.validation.functional && run.validation.command_id !== "approved_functional_checks" ? <p className="mt-3 text-xs text-ra-text-secondary" data-testid={`run-validation-${run.task_id}`}>验证：<span className="font-mono">{run.validation.command_id}</span> · <span title={runtimeTitle(run.validation.status)}>{runtimeMessage(run.validation.status).label}</span>{run.validation.summary ? ` · ${run.validation.summary}` : ""}</p> : null}
+      {selected ? (
+        <details>
+          <summary className="min-h-7 cursor-pointer text-sm text-ra-text-secondary">
+            完整记录 · {activityCount}
+          </summary>
+          {history}
+        </details>
+      ) : history}
+    </section>
+  );
 }
 
-function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(defaultOpen);
+function RunCard({ run, selected = false, duplicate }: { run: PlatformAgentRun; selected?: boolean; duplicate: boolean }) {
+  const [open, setOpen] = useState(selected);
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
   const currentActivity = run.current_activity;
   const changeSummary = run.change_summary;
+  const queueOrCancelled = run.status === "QUEUED" || run.status === "CANCELLED";
+  const routineActivity = !currentActivity?.description && (
+    (run.status === "QUEUED" && currentActivity?.category === "PLAN" && activityTitleRestatesCategory("PLAN", currentActivity.title))
+    || (run.status === "CANCELLED" && currentActivity?.title === "Queued task cancelled")
+  );
   const sources = run.usage.unreconciled_sources;
   const usage = run.usage.unreconciled_sources ? null : deriveUsagePresentation(run.usage);
 
@@ -824,17 +841,18 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
     <li data-testid={`run-${run.task_id}`} className="rounded-xl border border-ra-border bg-ra-base p-4">
       <button type="button" id={`run-toggle-${run.task_id}`} data-testid={`run-toggle-${run.task_id}`} aria-expanded={open} aria-controls={`run-detail-${run.task_id}`} aria-label={runToggleAriaLabel(run)} onClick={() => setOpen((value) => !value)} className="w-full rounded-lg px-1 py-1 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex min-w-0 items-start gap-2">{open ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" />}<div className="min-w-0"><p className="min-w-0 break-words text-sm font-medium text-ra-text" data-testid={`run-heading-${run.task_id}`}>{runHeading(run)}</p>{runHasNonemptyTitle(run) && runTaskId(run) ? <p className="mt-1 min-w-0 break-all font-mono text-xs text-ra-text-tertiary" data-testid={`run-task-id-${run.task_id}`}>ID {runTaskId(run)}</p> : null}<p className="mt-1 text-xs text-ra-text-tertiary">{run.repository} · {run.executor_kind} · {relativeTime(run.updated_at)}</p></div></div>
+          <div className="flex min-w-0 items-start gap-2">{open ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" />}<div className="min-w-0"><p className="min-w-0 break-words text-sm font-medium text-ra-text" data-testid={`run-heading-${run.task_id}`}>{runHeading(run)}</p>{(duplicate || (open && !selected)) && runHasNonemptyTitle(run) && runTaskId(run) ? <p className="mt-1 min-w-0 break-all font-mono text-xs text-ra-text-tertiary" data-testid={`run-task-id-${run.task_id}`}>ID {runTaskId(run)}</p> : null}<p className="mt-1 text-xs text-ra-text-tertiary">{relativeTime(run.updated_at)}</p></div></div>
           <span data-testid={`run-state-${run.task_id}`} className={cn("shrink-0 rounded-full px-2.5 py-1 text-xs font-medium", toneBadge(runStateTone(runDisplayState(run)), true))} title={runtimeTitle(runDisplayState(run))}>{runStateStyle(runDisplayState(run)).label}</span>
         </div>
       </button>
 
-      {/* Stage is already introduced by its own `阶段：` label, so wrapping it in
-          a bordered pill made a plain fact look like a status. Only the
-          tone-carrying liveness value keeps a pill (`#448` §12: no chips as a
-          substitute for hierarchy). */}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs"><span className="text-ra-text-secondary">阶段：{executionStageLabel(run.stage)}</span>{!inactiveDispatch(run) && <span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))} data-testid={`run-liveness-${run.task_id}`}>活跃度：{livenessLabel(livenessKey(run.liveness))}</span>}<span className="inline-flex items-center gap-1 text-ra-text-secondary" data-testid={`run-agent-${run.task_id}`}><UserRound className="h-3.5 w-3.5" aria-hidden="true" />{agentLabel(currentAgent)}</span>{lastActivityAt(run) ? <span className="text-ra-text-tertiary">最近活动 {relativeTime(lastActivityAt(run))}</span> : null}</div>
-      {currentActivity ? (
+      {!queueOrCancelled && !inactiveDispatch(run) && (
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-ra-text-secondary">
+          <span className={cn("rounded-full px-2 py-0.5", livenessBadge(run.liveness))} data-testid={`run-liveness-${run.task_id}`}>活跃度：{livenessLabel(livenessKey(run.liveness))}</span>
+          {currentAgent && <span data-testid={`run-agent-${run.task_id}`}>{agentLabel(currentAgent)}</span>}
+        </div>
+      )}
+      {!routineActivity && currentActivity ? (
         <div className="mt-3 border-t border-ra-border/60 pt-3" data-testid={`run-current-activity-${run.task_id}`}>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Activity className={cn("h-3.5 w-3.5", categoryClass(currentActivity.category))} aria-hidden="true" />
@@ -860,8 +878,8 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
               contributed a blank 4px gap to a row that is already dense. */}
           {currentActivity.description ? <p title={currentActivity.description} className="mt-1 break-words text-xs text-ra-text-tertiary">{currentActivity.title === "Model selected" ? modelChoice(currentActivity.description) : runtimeExplanation(tidyDetail(currentActivity.description))}</p> : null}
         </div>
-      ) : <p className="mt-3 text-xs text-ra-text-tertiary">暂无当前结构化活动。</p>}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count > 0 ? `变更记录：${changeSummary.file_count} 个文件 · +${changeSummary.additions} -${changeSummary.deletions}` : "未记录到可展示的文件变更"}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? run.goal_title !== runHeading(run) && <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary && (!queueOrCancelled || changeSummary.file_count > 0) ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count > 0 ? `变更记录：${changeSummary.file_count} 个文件 · +${changeSummary.additions} -${changeSummary.deletions}` : "未记录到可展示的文件变更"}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
 
       {run.goal_id || runTaskId(run) ? (
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary">
@@ -933,9 +951,9 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                 </span>}
               </>
             ) : usage?.kind === "no-observations" ? (
-              <span>尚无用量观测记录</span>
+              <span>尚无用量观测记录 · 费用未知</span>
             ) : usage ? (
-              <span>用量未知：{usage.observation_count} 条观测均未提供数值</span>
+              <span>用量未知：{usage.observation_count} 条观测均未提供数值 · 费用未知</span>
             ) : null}
           </div>
           <span
@@ -994,12 +1012,6 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             供应方未提供用量；UNKNOWN 不是 0，后续派发保持停止。
           </p>
         ) : null}
-        {(usage?.kind === "no-observations" || usage?.kind === "all-unknown") &&
-        run.budget?.enforcement_class !== "USAGE_UNKNOWN" ? (
-          <p className="mt-2 text-xs text-ra-text-tertiary">
-            还没有用量记录（不会把缺失的用量当成 0）。
-          </p>
-        ) : null}
         {run.budget?.stop_reason === "usage_reservation_overrun" ? (
           <p
             data-testid={`run-usage-overrun-${run.task_id}`}
@@ -1022,7 +1034,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
       ) : null}
       {run.failure_classification ? <p title={run.failure_classification} data-testid={`run-failure-${run.task_id}`} className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation(run.failure_classification)}</p> : null}
       {run.budget?.stop_reason ? <p title={run.budget.stop_reason} data-testid={`run-stop-reason-${run.task_id}`} className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.budget.stop_reason)}</p> : null}
-      <RunDetail run={run} open={open} />
+      <RunDetail selected={selected} run={run} open={open} />
     </li>
   );
 }
@@ -1056,6 +1068,15 @@ export function RunsPage() {
   const selectedRun = selectedQuery.data?.task_id === requestedTaskId
     && (!requestedGoalId || selectedQuery.data.goal_id === requestedGoalId)
     ? selectedQuery.data : undefined;
+  // Keep identical titles distinguishable before opening an attempt.
+  const headings = new Set(selectedRun ? [runHeading(selectedRun)] : []);
+  const duplicates = new Set<string>();
+  for (const run of visibleRuns) {
+    if (run.task_id === requestedTaskId) continue;
+    const heading = runHeading(run);
+    if (headings.has(heading)) duplicates.add(heading);
+    headings.add(heading);
+  }
   const selectedGoalMismatch = Boolean(requestedGoalId && selectedQuery.data
     && selectedQuery.data.task_id === requestedTaskId && selectedQuery.data.goal_id !== requestedGoalId);
   const runsOffline = runsQuery.fetchStatus === "paused";
@@ -1087,18 +1108,13 @@ export function RunsPage() {
         title="运行记录"
         icon={PlayCircle}
         description={
-          <>
-            <span className="block">
-              每个 Agent 尝试的完整记录，用来排查问题；日常查看进度请打开目标。
-            </span>
-            <span
-              id="runs-cost-context"
-              data-testid="runs-cost-context"
-              className="mt-1 block text-xs leading-5 text-ra-text-tertiary"
-            >
-              用量和费用是本地观测值，不是账单；没有记录的用量不会当成 0。
-            </span>
-          </>
+          <span
+            id="runs-cost-context"
+            data-testid="runs-cost-context"
+            className="block text-xs leading-5 text-ra-text-tertiary"
+          >
+            用量和费用是本地观测值，不是账单；没有记录的用量不会当成 0。
+          </span>
         }
       />
       {requestedGoalId && (
@@ -1131,7 +1147,7 @@ export function RunsPage() {
               指定运行不属于当前筛选的目标；可清除目标筛选后查看该运行。
             </p>
           )}
-          {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} defaultOpen /></ul>}
+          {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} selected duplicate={duplicates.has(runHeading(selectedRun))} /></ul>}
         </section>
       )}
       {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
@@ -1165,7 +1181,7 @@ export function RunsPage() {
         )
       )}
       {runsQuery.data !== undefined && <ul className="space-y-2" data-testid="runs-list">
-        {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} />)}
+        {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} duplicate={duplicates.has(runHeading(run))} />)}
         {requestedGoalId && visibleRuns.length === 0 && !requestedTaskId ? (
           <li data-testid="runs-goal-page-empty" className="rounded-2xl border border-dashed border-ra-border px-4 py-6 text-center text-sm text-ra-text-secondary">
             {hasNextPage

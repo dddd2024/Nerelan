@@ -198,3 +198,30 @@ it.each(["CANCELLED", "INTERRUPTED", "FAILED"])("keeps evidence without suggesti
   expect(screen.queryByTestId("functional-next-action")).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "返回原需求" })).toHaveAttribute("href", "/?goal=g");
 });
+
+it("keeps cancelled queue history reachable without asking for an unstarted test", async () => {
+  const data = detail("CANCELLED", []);
+  const { change_capture, ...cancelled } = data;
+  Object.assign(cancelled.frontend_task, { state: "CANCELLED", testStatus: "PENDING",
+    functionalValidation: { status: "UNVERIFIED" }, permissionProfile: "ASK_FOR_APPROVAL" });
+  await open(cancelled);
+  await userEvent.click(screen.getByTestId("desktop-pane-activity"));
+  expect(screen.getByRole("link", { name: "运行记录" })).toHaveAttribute("href", "/runs?task=t");
+  expect(screen.getByTestId("task-detail-header")).toHaveTextContent("已取消");
+  expect(screen.queryByTestId("task-settlement-card")).toBeNull();
+  const diagnostics = screen.getByTestId("task-diagnostics");
+  expect(diagnostics).not.toHaveAttribute("open");
+  expect(diagnostics).toHaveTextContent("操作前询问");
+  expect(diagnostics).toHaveTextContent("尚未完成测试");
+  expect(screen.getByRole("button", { name: "编辑权限" })).toBeEnabled();
+});
+
+it("preserves the result and blocker when cancellation left evidence", async () => {
+  const data = detail("CANCELLED");
+  Object.assign(data.frontend_task, { state: "CANCELLED", blocker: "Workspace unavailable", testStatus: "FAIL" });
+  await open(data);
+  expect(screen.getByTestId("changes-file-first.txt")).toBeDisabled();
+  await userEvent.click(screen.getByTestId("desktop-pane-activity"));
+  expect(screen.getByTestId("task-settlement-card")).toBeVisible();
+  expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("Workspace unavailable");
+});

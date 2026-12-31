@@ -233,10 +233,10 @@ describe("Agent Runs page", () => {
     expect(screen.queryByTestId("run-pr-task-demo-2")).not.toBeInTheDocument();
   });
 
-  it("states the read-model contract in the page copy", () => {
+  it("keeps the cost caveat visible without a second page introduction", () => {
     renderWithProviders(<RunsPage />);
     expect(
-      screen.getByText(/每个 Agent 尝试的完整记录，用来排查问题；日常查看进度请打开目标。/),
+      screen.getByText(/用量和费用是本地观测值，不是账单/),
     ).toBeInTheDocument();
   });
 
@@ -522,8 +522,9 @@ describe("Agent Runs page", () => {
     expect(region).toHaveAttribute("id", "run-detail-task-demo-2");
     const overview = within(region).getByTestId("run-overview-task-demo-2");
     expect(overview).toBeInTheDocument();
-    expect(within(overview).getByText("执行")).toBeInTheDocument();
-    expect(within(overview).getByText("Coder")).toBeInTheDocument();
+    const facts = within(overview).getByLabelText("执行信息");
+    expect(within(facts).getByText("执行")).toBeInTheDocument();
+    expect(within(facts).getByText("Coder")).toBeInTheDocument();
     expect(within(region).getByText("执行活动")).toBeInTheDocument();
     expect(within(region).getByText("变更文件")).toBeInTheDocument();
     expect(within(region).getByText("活动")).toBeInTheDocument();
@@ -568,6 +569,10 @@ describe("Agent Runs page", () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />, { initialEntries: [`/runs?task=${taskId}`] });
 
+    const history = await screen.findByText("完整记录", { exact: false, selector: "summary" });
+    expect(history.closest("details")).not.toHaveAttribute("open");
+    await user.click(history);
+    expect(history.closest("details")).toHaveAttribute("open");
     const toggle = await screen.findByRole("button", { name: "显示较早活动" });
     const list = screen.getByRole("list", { name: "运行活动时间线" });
     expect(toggle).toHaveAttribute("aria-controls", list.id);
@@ -827,6 +832,7 @@ describe("Agent Runs page", () => {
 
     const noObservations = await screen.findByTestId("run-usage-task-usage-no-obs");
     expect(noObservations.textContent).toContain("尚无用量观测记录");
+    expect(noObservations).toHaveTextContent("费用未知");
     expect(noObservations.textContent).not.toContain("tokens");
 
     const allUnknownUsage = await screen.findByTestId("run-usage-task-usage-all-unknown");
@@ -1068,18 +1074,19 @@ describe("Agent Runs page", () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
 
-    const idElement = await screen.findByTestId(`run-task-id-${longId}`);
-    // The full public id is present as text (not truncated to empty); actual
-    // wrapping/overflow is supervisor-verified in a real browser viewport.
-    expect(idElement.textContent).toContain(longId);
-
-    const toggle = screen.getByTestId(`run-toggle-${longId}`);
+    const toggle = await screen.findByTestId(`run-toggle-${longId}`);
+    expect(toggle).not.toHaveTextContent(longId);
     expect(toggle.getAttribute("aria-label") ?? "").toContain(longId);
 
     toggle.focus();
     expect(document.activeElement).toBe(toggle);
     await user.keyboard("{Enter}");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const idElement = await screen.findByTestId(`run-task-id-${longId}`);
+    // The full public id is present as text (not truncated to empty); actual
+    // wrapping/overflow is supervisor-verified in a real browser viewport.
+    expect(idElement.textContent).toContain(longId);
+
     const region = await screen.findByTestId(`run-detail-${longId}`);
     expect(region).toHaveAttribute("role", "region");
     await user.keyboard("{Enter}");
