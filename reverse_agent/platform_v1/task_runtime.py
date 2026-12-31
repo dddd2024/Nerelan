@@ -20,9 +20,10 @@ import hashlib
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, TypedDict
+from typing import Any, Callable, Iterator, Literal, Mapping, Protocol, TypedDict
 
 # ---------------------------------------------------------------------------
 # Result contract
@@ -412,19 +413,43 @@ def _normalize_executor_kind(kind: str) -> str:
     return kind.strip().casefold()
 
 
+@contextmanager
+def _builtin_adapter_setup(kind: str) -> Iterator[None]:
+    """Translate a selected adapter's import failure into a blocked task."""
+    try:
+        yield
+    except ImportError as exc:
+        raise ExecutorRuntimeError(f"{kind}_adapter_unavailable") from exc
+
+
+def _create_opencode_executor(**kwargs: Any) -> Executor:
+    with _builtin_adapter_setup("opencode"):
+        from .opencode_executor import OpenCodeExecutor
+        return OpenCodeExecutor(**kwargs)
+
+
+def _create_codex_executor(**kwargs: Any) -> Executor:
+    with _builtin_adapter_setup("codex"):
+        from .codex_executor import CodexExecutor
+        return CodexExecutor(**kwargs)
+
+
+def _create_claude_code_executor(**kwargs: Any) -> Executor:
+    with _builtin_adapter_setup("claude_code"):
+        from .claude_executor import ClaudeCodeExecutor
+        return ClaudeCodeExecutor(**kwargs)
+
+
 class ExecutorRouter:
     """Dispatch to the registered executor for a given executor_kind."""
 
     def __init__(self) -> None:
-        from .opencode_executor import OpenCodeExecutor
-        from .codex_executor import CodexExecutor
-        from .claude_executor import ClaudeCodeExecutor
-
+        # Independent registrations never need to import a built-in adapter.
         self._registry: dict[str, Callable[..., Executor]] = {
             "deterministic_fixture": lambda **_: DeterministicFixtureExecutor(),
-            "opencode": lambda **kwargs: OpenCodeExecutor(**kwargs),
-            "codex": lambda **kwargs: CodexExecutor(**kwargs),
-            "claude_code": lambda **kwargs: ClaudeCodeExecutor(**kwargs),
+            "opencode": _create_opencode_executor,
+            "codex": _create_codex_executor,
+            "claude_code": _create_claude_code_executor,
         }
 
     def register(self, kind: str, factory: Callable[..., Executor]) -> None:
