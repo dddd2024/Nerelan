@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { TasksPage } from "@/routes/tasks";
+import * as projectClient from "@/lib/project-client";
 import { ProjectLinks } from "@/components/project-links";
 import { renderWithProviders } from "./test-utils";
 
@@ -13,7 +15,7 @@ const history = { repository: tool.repository, current, unavailable: 0, older: [
 const open = () => screen.getByRole("button", { name: /打开已保存版/ });
 
 beforeEach(() => { vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1"); });
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 function host(read: () => Response | Promise<Response>, saved = current) {
   const calls: string[] = [];
@@ -104,4 +106,24 @@ it("names the exact version and distinguishes unsaved work from the opened file"
   renderWithProviders(<ProjectLinks desktop projects={[tool]} />);
   await userEvent.click(open());
   expect(await screen.findByRole("status")).toHaveTextContent("未包含尚未保存的改动");
+});
+
+it("names plain folders and their real task destination without offering Git history or offline open", async () => {
+  vi.unstubAllEnvs();
+  const folder = { ...tool, offlineApp: false, mode: "directory", repoDir: "D:/课程/材料清单" };
+  const view = renderWithProviders(<ProjectLinks desktop projects={[folder]} />);
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.getByRole("link")).toHaveTextContent("任务记录");
+  expect(screen.queryByText("版本和草稿")).toBeNull();
+  view.unmount();
+
+  vi.spyOn(projectClient, "fetchProjectCatalog").mockResolvedValue({ canChooseLocal: true, projects: [folder] });
+  const read = vi.spyOn(projectClient, "fetchProjectVersions");
+  renderWithProviders(<TasksPage />, { initialEntries: ["/tasks?repository=" + encodeURIComponent(folder.repository)] });
+  expect(await screen.findByText(/普通文件夹/)).toBeVisible();
+  const filter = screen.getByTestId("tasks-repository-filter");
+  expect(filter).toHaveTextContent("材料清单");
+  expect(filter).toHaveTextContent(folder.repoDir);
+  expect(filter).not.toHaveTextContent(folder.repository);
+  expect(read).not.toHaveBeenCalled();
 });

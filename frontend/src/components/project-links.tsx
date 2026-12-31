@@ -11,6 +11,10 @@ export function projectName(project: RegisteredProject) {
   return project.repoDir.split(/[\\/]/).filter(Boolean).at(-1) ?? project.repository;
 }
 
+export function projectDestination(project: RegisteredProject) {
+  return project.mode === "directory" ? "任务记录" : "版本和草稿";
+}
+
 /** Only group a host-registered local identity. Identical folder names stay distinct. */
 export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject[]) {
   const projects = localProjects(catalog).filter(project => !project.offlineApp || project.appTitle || goals.some(goal => goal.repository === project.repository));
@@ -56,7 +60,7 @@ export function ProjectLinks({ projects, compact = false, desktop = false }: {
                   </span>
                 )}
               </span>
-              {!compact && <span className="text-xs text-ra-text-secondary">版本和草稿</span>}
+              {!compact && <span className="text-xs text-ra-text-secondary">{projectDestination(project)}</span>}
               <ChevronRight aria-hidden className="size-3.5 shrink-0 text-ra-text-tertiary" />
             </Link>
           );
