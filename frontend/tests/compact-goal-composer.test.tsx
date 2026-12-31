@@ -95,6 +95,7 @@ describe("GoalComposer compact progressive disclosure", () => {
     const summary = screen.getByTestId("goal-composer-execution-summary");
     expect(summary).toBeVisible();
     expect(summary).toHaveTextContent("Nerelan");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveClass("text-[11px]", "leading-4");
     expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("仓库")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("执行模式")).not.toBeInTheDocument();

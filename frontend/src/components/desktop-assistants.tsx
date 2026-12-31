@@ -61,7 +61,8 @@ function explainShort(error: Error) {
   }
 }
 
-export function DesktopAssistants({ status, executors, selected, pending, disabled, error, onChoose }: {
+export function DesktopAssistants({ inline, status, executors, selected, pending, disabled, error, onChoose }: {
+  inline?: boolean;
   status: DesktopAssistantStatus;
   executors?: UsableExecutor[];
   selected?: string;
@@ -97,8 +98,8 @@ export function DesktopAssistants({ status, executors, selected, pending, disabl
   }
 
   return (
-    <fieldset disabled={disabled} className="mx-3 mb-2 min-w-0">
-      <legend className="mb-2 text-sm font-medium text-ra-text">选择执行器</legend>
+    <fieldset disabled={disabled} className={inline ? "min-w-0" : "mx-3 mb-2 min-w-0"}>
+      <legend className={inline ? "sr-only" : "mb-2 text-sm font-medium text-ra-text"}>选择执行器</legend>
       <div className="flex flex-wrap items-center gap-2">
         {usableExecutors.map(({ id, name }) => {
           const picked = id === selected;
@@ -106,14 +107,15 @@ export function DesktopAssistants({ status, executors, selected, pending, disabl
             <button key={id} type="button" aria-pressed={picked}
               onClick={() => onChoose(id)}
               className={cn("inline-flex min-h-10 max-w-full flex-wrap items-center gap-x-2 rounded-lg border px-3 py-1.5 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-70",
-                picked ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text hover:bg-ra-light/60")}>
+                inline ? (picked ? "border-transparent bg-ra-accent/10 text-ra-accent" : "border-transparent text-ra-text-secondary hover:bg-ra-light")
+                  : picked ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text hover:bg-ra-light/60")}>
               {pending === id ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
                 : picked && <Check aria-hidden className="h-4 w-4 text-ra-accent" />}
               <span className="font-medium">{name}</span>
               {pending === id ? (
                 <span className="text-xs text-ra-text-secondary">切换中…</span>
               ) : picked ? (
-                <span className="text-xs text-ra-text-secondary">已选用</span>
+                <span className={inline ? "sr-only" : "text-xs text-ra-text-secondary"}>已选用</span>
               ) : null}
             </button>
           );
