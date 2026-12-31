@@ -10,7 +10,7 @@ import { HistoryPagination, useHistoryCursor } from "@/components/history-pagina
 import { goalIssueKey } from "@/components/sidebar";
 import { fetchGoalsPage, type PlatformGoal } from "@/lib/platform-client";
 import { formatRelativeTime } from "@/lib/format";
-import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef, type GoalGroup } from "@/lib/goal-view";
+import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalLink, goalState, goalTitle, issueRef, type GoalGroup } from "@/lib/goal-view";
 import { cn } from "@/lib/cn";
 
 const GROUPS: Array<{ id: GoalGroup; title: string; empty?: string; fold?: number }> = [
@@ -19,14 +19,6 @@ const GROUPS: Array<{ id: GoalGroup; title: string; empty?: string; fold?: numbe
   { id: "stopped", title: "已停下", fold: 5 },
   { id: "ended", title: "已结束", fold: 3 },
 ];
-
-/** Goals that have not run yet continue on the approvals page. */
-const BEFORE_RUN = new Set(["DRAFT", "PLANNED", "APPROVED"]);
-
-function goalLink(goal: PlatformGoal): string {
-  const id = encodeURIComponent(goal.id);
-  return BEFORE_RUN.has(goal.status) ? `/approvals?goal=${id}` : `/?goal=${id}`;
-}
 
 interface Row {
   goal: PlatformGoal;

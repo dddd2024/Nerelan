@@ -156,6 +156,12 @@ function GoalDetail({
         {compactExecutorLabel(goal)} · {compactModelLabel(goal)} · {projectDisplayName}
       </p>
 
+      {canPlan && goal.orchestration_mode === "single" && goal.executor_kind !== "deterministic_fixture" && (
+        <p className="mt-4 rounded-lg bg-ra-accent/5 px-3 py-2.5 text-sm leading-6 text-ra-text-secondary">
+          <strong className="mr-2 font-medium text-ra-text">草稿已保存</strong>
+          还没有开始执行。可以修改需求，或稍后从“目标”里继续。
+        </p>
+      )}
       <GoalReviewEditor goal={goal} busy={pending} onEditingChange={setEditing}
         onConfigurationReady={onConfigurationReady} onSaveConfiguration={onSaveConfiguration} onSavePlan={onSavePlan} />
       {!configurationReady && canPlan && <p className="mt-3 text-sm text-ra-text-secondary">
