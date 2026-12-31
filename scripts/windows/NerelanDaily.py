@@ -123,16 +123,20 @@ class Daily:
     def git(self, *args):
         result = subprocess.run(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null",
                                  "-c", "core.fsmonitor=false", *args], env=self.env, cwd=self.repo,
-                                capture_output=True, timeout=45)
+                                capture_output=True, timeout=45,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         require(result.returncode == 0, "无法核对或切换日常版代码。请检查 Git、工作目录和磁盘空间。")
         return result.stdout.decode("utf8").strip()
 
     def checkout(self):
-        require(Path(self.git("rev-parse", "--show-toplevel")).resolve() == self.repo
-                and not self.git("branch", "--show-current")
-                and not self.git("status", "--porcelain", "--untracked-files=normal"),
+        # Porcelain v2 binds detached-HEAD identity and cleanliness in one
+        # observation. Cross-check the revision with the exact worktree root.
+        root, sha = self.git("rev-parse", "--show-toplevel", "--verify", "HEAD").splitlines()
+        status = self.git("status", "--porcelain=v2", "--branch", "--untracked-files=normal")
+        require(Path(root).resolve() == self.repo and SHA.fullmatch(sha)
+                and status.splitlines() == [f"# branch.oid {sha}", "# branch.head (detached)"],
                 "日常版目录有改动或已切换到开发分支。为保护文件，未覆盖任何内容。")
-        return self.git("rev-parse", "--verify", "HEAD")
+        return sha
 
     def catalog(self):
         data = read(self.record)
@@ -171,11 +175,15 @@ class Daily:
             atomic(self.record, data)
 
     def running(self, sha, *, reveal=False):
-        connected = []
-        for port in PORTS:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def listening(port):
             with socket.socket() as s:
                 s.settimeout(0.2)
-                connected.append(s.connect_ex(("127.0.0.1", port)) == 0)
+                return s.connect_ex(("127.0.0.1", port)) == 0
+
+        with ThreadPoolExecutor(max_workers=len(PORTS)) as pool:
+            connected = list(pool.map(listening, PORTS))
         if not any(connected):
             return None
         require(all(connected), "日常版端口只部分可用。已保留现有服务，请核对后台状态。")

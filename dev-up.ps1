@@ -125,63 +125,52 @@ function Fail-Closed([string]$msg) {
 }
 
 function Find-Executable([string]$name) {
-  $exts = @($env:PATHEXT -split ";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
   $searchExts = @()
-  foreach ($ext in $exts) {
-    $e = if ($ext.StartsWith('.')) { $ext } else { ".$ext" }
-    $searchExts += $e
+  foreach ($suffix in (($env:PATHEXT -split ";") + @(".cmd", ".ps1", ".bat", ".exe", ".com"))) {
+    if ([string]::IsNullOrWhiteSpace($suffix)) { continue }
+    $ext = if ($suffix.StartsWith('.')) { $suffix } else { ".$suffix" }
+    if ($ext -notin $searchExts) { $searchExts += $ext }
   }
-  $searchExts += @(".cmd", ".ps1", ".bat", ".exe", ".com", "")
-
-  $candidates = @($env:PATH -split ";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-  $candidates += @((Get-Location).Path)
-
+  $searchExts += ""
+  $cwd = (Get-Location).Path
+  $candidates = @($env:PATH -split ";") + @($cwd)
   foreach ($dir in $candidates) {
+    if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+    # File.Exists avoids a PowerShell provider lookup for every PATH x PATHEXT miss.
+    $base = $dir.Trim('"')
+    if (![IO.Path]::IsPathRooted($base)) { $base = [IO.Path]::Combine($cwd, $base) }
     foreach ($ext in $searchExts) {
-      $candidate = Join-Path $dir "${name}${ext}"
-      if (Test-Path -LiteralPath $candidate) {
-        return (Get-Item -LiteralPath $candidate).FullName
-      }
+      $candidate = [IO.Path]::Combine($base, "$name$ext")
+      if ([IO.File]::Exists($candidate)) { return (Get-Item -LiteralPath $candidate).FullName }
     }
   }
 
   $found = Get-Command -Name $name -CommandType Application, Filter, Function, Cmdlet, ExternalScript -ErrorAction SilentlyContinue
   if ($found) {
     if ($found -is [array] -and $found.Length -gt 0) { $found = $found[0] }
-    $source = $found.Source
-    if ($source -match '\.(ps1|cmd|bat|exe|com)$') { return $source }
-    foreach ($dir in $candidates) {
-      foreach ($ext in $searchExts) {
-        $candidate = Join-Path $dir "${name}${ext}"
-        if (Test-Path -LiteralPath $candidate) {
-          return (Get-Item -LiteralPath $candidate).FullName
-        }
-      }
-    }
-    return $source
+    return $found.Source
   }
   return $null
 }
 
 function Is-PortInUse([int]$port) {
-  try {
-    $tcp = New-Object Net.Sockets.TcpClient
-    $ar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
-    $wait = $ar.AsyncWaitHandle.WaitOne(700, $false)
-    if (-not $wait) {
-      try { $tcp.Close() } catch {}
-      return $false
-    }
-    $tcp.EndConnect($ar) | Out-Null
-    $tcp.Close()
-    return $true
-  } catch {
-    return $false
+  # A closed loopback connection can take 700 ms on Windows. Inspect
+  # listeners instead, including wildcard binds that can occupy this port.
+  foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+    if ($ep.Port -eq $port -and ($ep.Address.Equals([Net.IPAddress]::Loopback) -or
+        $ep.Address.Equals([Net.IPAddress]::Any) -or $ep.Address.Equals([Net.IPAddress]::IPv6Any) -or
+        ($ep.Address.IsIPv4MappedToIPv6 -and $ep.Address.MapToIPv4().Equals([Net.IPAddress]::Loopback)))) { return $true }
   }
+  return $false
 }
 
 function Get-PortProcess([int]$port) {
   try {
+    if (("NerelanOwnedJob" -as [type]) -and [NerelanOwnedJob].GetMethod("LoopbackPid")) {
+      $owner = [NerelanOwnedJob]::LoopbackPid($port)
+      if ($owner) { return $owner }
+      return $null
+    }
     $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction Stop)
     if ($owners.Count -eq 1) { return $owners[0].OwningProcess }
   } catch { return $null }
@@ -742,7 +731,22 @@ $combinedProc = Start-ServiceProcess `
   -cmd $py -serviceArgs @("-m", "reverse_agent.platform_v1.trusted_host") `
   -env $combinedTrustedHostEnv -cwd $repoDir -logDir $runtimeDir
 
-Start-Sleep -Milliseconds 2000
+# Both services are independent until the trusted client attaches.
+# Keep both in the same failure cleanup list and retain all health checks.
+$frontendProc = Start-ServiceProcess `
+  -name "frontend-vite" `
+  -cmd $npm -serviceArgs @("--prefix", "frontend", "run", "dev", "--", "--host", "127.0.0.1", "--port", [string]$FrontendPort, "--strictPort", "--configLoader", "runner") `
+  -env $frontendEnv -cwd $repoDir -logDir $runtimeDir
+
+# Poll for early readiness. Retain the full HTTP retry allowance for
+# slower machines and fail through the owned cleanup path on process exit.
+$bindDeadline = [DateTime]::UtcNow.AddMilliseconds(2000)
+try {
+  while ([DateTime]::UtcNow -lt $bindDeadline -and !$combinedProc.HasExited -and !$frontendProc.HasExited) {
+    if ((Is-PortInUse $ModelControlPort) -and (Is-PortInUse $TaskApiPort)) { break }
+    Start-Sleep -Milliseconds 100
+  }
+} catch { Fail-Closed "Unable to inspect service listeners" }
 
 if (-not $combinedProc.HasExited) {
   $mcHealthy = Wait-ServiceReady -url "$ModelControlUrl/api/model-profiles"
@@ -756,13 +760,6 @@ if (-not $combinedProc.HasExited) {
 } else {
   Fail-Closed "Combined trusted host exited before health check"
 }
-
-$frontendProc = Start-ServiceProcess `
-  -name "frontend-vite" `
-  -cmd $npm -serviceArgs @("--prefix", "frontend", "run", "dev", "--", "--host", "127.0.0.1", "--port", [string]$FrontendPort, "--strictPort", "--configLoader", "runner") `
-  -env $frontendEnv -cwd $repoDir -logDir $runtimeDir
-
-Start-Sleep -Milliseconds 1500
 
 if (-not $frontendProc.HasExited) {
   if (-not (Wait-ServiceReady -url "$FrontendUrl/")) {
