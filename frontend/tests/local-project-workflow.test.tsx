@@ -475,7 +475,7 @@ describe("Task detail local delivery", () => {
   it("trials the saved web tool and reuses the version editor without an empty original", async () => {
     const { fetchMock, deliverBodies } = stubHost({
       projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
-      task: taskResponse({ executor_kind: "codex", binding_ref: "native",
+      task: taskResponse({ executor_kind: "codex", binding_ref: "native", goal_id: DELIVERED.goal_id,
         frontend_task: { id: TASK_ID, title: "Tool", state: "READY_FOR_HUMAN", executor: "codex" },
         evidence: [{ id: "receipt", category: "LocalDelivery", label: DELIVERED.branch, value: DELIVERED.commit_sha,
           status: "info", detail: JSON.stringify({ ...DELIVERED, first_version: true }) }] }),
@@ -484,6 +484,8 @@ describe("Task detail local delivery", () => {
     renderWithProviders(<Harness />);
     const preview = await screen.findByRole("button", { name: "打开试用" });
     expect(screen.queryByText("取回改动前的版本")).toBeNull();
+    expect(screen.getByText(/本机已保存 · 01234567/)).toBeVisible();
+    expect(screen.queryByTestId("task-settlement-card")).toBeNull();
     fetchMock.mockResolvedValueOnce(jsonResponse({ task_id: TASK_ID, opened: true, commit_sha: DELIVERED.commit_sha }));
     await user.click(preview);
     expect(await screen.findByText(/独立的离线窗口/)).toBeVisible();

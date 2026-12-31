@@ -1,12 +1,13 @@
 import { useGoalDisplayNames } from "@/lib/goal-display-names";
 import { GoalDisplayNameEditor } from "@/components/goal-display-name-editor";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft, ExternalLink, CheckCircle2 } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { StopLocalTask } from "@/components/stop-local-task";
 import { taskProjectHref } from "@/lib/task-project";
 import { ProjectLinks, projectDestination, projectName, splitProjects } from "@/components/project-links";
 import { useRegisteredProjects } from "@/hooks/use-projects";
+import { VersionActions } from "@/components/local-delivery-panel";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { firstStoppedAttempt, mergeTimelineSteps } from "@/components/goal-timeline";
@@ -24,7 +25,7 @@ import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, 
 import { GoalStartOperationError } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
-import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
+import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef, saveChecks, savedGoal } from "@/lib/goal-view";
 import { homeResetSignalLine } from "@/lib/home-reset-signal";
 import { PlatformClientError } from "@/lib/platform-client";
 
@@ -105,8 +106,9 @@ export function HomePage() {
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
   const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
+  const saved = useMemo(() => detailGoal && savedGoal(detailGoal), [detailGoal]);
   const settlementCard = useMemo(() => {
-    if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
+    if (!detailGoal || saved || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
     const steps = timelineQuery.data?.steps ?? [];
     const lastStep = [...steps].reverse().find((s) => s.attempts.length > 0) ?? steps[steps.length - 1];
     const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
@@ -176,11 +178,13 @@ export function HomePage() {
         backLabel="返回目标列表"
       />
     );
-  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data]);
+  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data, saved]);
   const { data: catalog, canChooseLocal } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
-  const localProject = projects.find(project => project.repository === detailGoal?.repository);
+  // A saved goal can be older than the current page of recent projects.
+  const localProject = catalog?.find(project => (project.mode === "local" || project.mode === "directory")
+    && project.repository === detailGoal?.repository);
   const platform = statusQuery.data;
   const accountPool = useAccountPool().data;
   // The goal's own window: several continuous runs can be active at once.
@@ -378,7 +382,7 @@ export function HomePage() {
           {singleResult && (
             <Link to={`/tasks/${encodeURIComponent(singleResult)}`} data-testid="open-task-result"
               className="inline-flex min-h-9 items-center rounded-lg bg-ra-accent px-3 text-sm text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2">
-              查看成果
+              {saved ? "版本详情" : "查看成果"}
             </Link>
           )}
           {activeWindow && detailGoal?.window_id === activeWindow.id ? (
@@ -404,6 +408,21 @@ export function HomePage() {
               {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
+              {saved && (
+                <section aria-label="本次保存记录" className="my-3 flex flex-wrap items-center gap-3 rounded-xl border border-ra-border bg-ra-input px-4 py-3">
+                  <div className="min-w-0 flex-1 basis-72">
+                    <h2 className="flex items-center gap-2 text-base font-medium text-ra-text">
+                      <CheckCircle2 aria-hidden className="size-5 text-ra-status-success" />
+                      已保存到本机
+                      <code className="rounded bg-ra-light px-2 py-0.5 text-xs" title={saved.commit_sha}>{saved.commit_sha.slice(0, 8)}</code>
+                    </h2>
+                    <p className="mt-1.5 text-sm leading-5 text-ra-text-secondary">{saveChecks(saved)}</p>
+                  </div>
+                  {saved.trials && canChooseLocal && localProject?.offlineApp && localProject.mode === "local" &&
+                    <VersionActions key={saved.taskId + saved.commit_sha} view="goal" offline
+                      receipt={{ taskId: saved.taskId, repository: detailGoal.repository, commitSha: saved.commit_sha }} />}
+                </section>
+              )}
               {settlementCard}
             </div>
             <GoalThread

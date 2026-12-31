@@ -6,7 +6,7 @@ import pytest
 
 from test_task_diff import change
 
-from reverse_agent.platform_v1.local_versions import _delivery_receipt
+from reverse_agent.platform_v1.local_versions import _delivery_receipt, recorded_goal_save
 from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.window_report import _goal_acceptance_basis
@@ -88,3 +88,25 @@ def test_valid_looking_history_requires_actual_parent_before_export(change, tmp_
                         "WHERE task_id=? AND category='LocalDelivery'", ("e" * 40, tid))
     with pytest.raises(RepositoryWorkspaceError, match="local_version_unavailable"):
         export_local_version(store.get_task(tid), registry, "saved", lambda _: pytest.fail("picker"))
+
+def test_recorded_save_only_reports_this_goals_checked_receipt():
+    sha = "1" * 40
+    first = dict(state="passed", name="打开网页", detail="private text")
+    unknown = dict(state="untested", name="使用体验", detail="not yet confirmed")
+    doc = dict(goal_id="g", task_id="t", repository="local/tool", branch="nerelan/save",
+               commit_sha=sha, base_sha="2" * 40, validation_profile="offline_html")
+    row = dict(category="LocalDelivery", value=sha, label="nerelan/save", status="DELIVERED")
+    task = SimpleNamespace(id="t", repository="local/tool", status="READY_FOR_REVIEW", evidence_refs=[row])
+    for trials in ([], [unknown], [dict(first, state="failed")], [first, {}], [first] * 21):
+        row["detail"] = json.dumps(dict(doc, validations=[dict(returncode=0, trials=trials)]))
+        assert recorded_goal_save(task, "g") is None
+    for result in (1, False, "0"):
+        row["detail"] = json.dumps(dict(doc, validations=[dict(returncode=result, trials=[first])]))
+        assert recorded_goal_save(task, "g") is None
+    row["detail"] = json.dumps(dict(doc, validations=[dict(returncode=0, trials=[first, unknown])]))
+    assert recorded_goal_save(task, "wrong") is None
+    assert recorded_goal_save(task, "g") == {"commit_sha": sha, "trials": {"passed": 1, "untested": 1}}
+    row["detail"] = json.dumps(dict(doc, validation_profile="pytest", validations=[dict(returncode=0)]))
+    assert recorded_goal_save(task, "g") == {"commit_sha": sha}
+    task.evidence_refs.append(row)
+    assert recorded_goal_save(task, "g") is None

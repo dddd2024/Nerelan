@@ -244,7 +244,12 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     activeWindow && !platformStatus.isError && !localProject;
 
   const awaitingReview = !stop && ["READY_FOR_HUMAN", "READY_FOR_REVIEW"].includes(displayTask.state);
-  const stateDotColor = awaitingReview ? "bg-ra-status-warning" : state.dot;
+  const savedVersion = awaitingReview && saved && !displayTask.draftPr && saved.goalId === displayTask.goalId
+    && displayTask.functionalValidation?.status !== "FAILED" && displayTask.testStatus !== "FAIL"
+    && saved.validations.length > 0 && saved.validations.every(item => item.returncode === 0)
+    && !trialRows.some(row => row.state === "failed")
+    ? saved.commitSha : undefined;
+  const stateDotColor = savedVersion ? "bg-ra-status-success" : awaitingReview ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);
   const checkAssistant = displayTask.hasLocalDraft || nextAction === "Check assistant";
   const goalHref = displayTask.goalId
@@ -296,7 +301,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-5 flex flex-col gap-3 border-b border-ra-border pb-4"
     >
-        {isTerminalTask && (
+        {isTerminalTask && !savedVersion && (
           <SettlementCard
             testId="task-settlement-card"
             tone={awaitingReview ? "warn" : taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
@@ -446,7 +451,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           <div className="group relative flex-shrink-0">
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
-              aria-label={state.label}
+              aria-label={savedVersion ? "已保存到本机" : state.label}
               title={stop ?? runtimeTitle(displayTask.state)}
             />
           </div>
@@ -475,8 +480,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
-            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
+          <Badge className={cn(savedVersion ? "border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success"
+            : awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
+            <span title={savedVersion ?? stop ?? runtimeTitle(displayTask.state)}>{savedVersion ? "本机已保存 · " + savedVersion.slice(0, 8) : state.label}</span>
           </Badge>
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
