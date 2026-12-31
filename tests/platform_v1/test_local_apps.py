@@ -167,6 +167,13 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                      "idempotency_key": "first"}
             code, first = post("goals", draft)
             assert code == 201
+            def catalog():
+                req = Request(f"http://127.0.0.1:{server.server_port}/api/projects",
+                              headers={"Origin": origin, "X-Nerelan-Client-Capability": "cap"})
+                with urlopen(req) as resp:
+                    return next(row for row in json.load(resp)["projects"] if row["repository"] == identity)
+
+            assert catalog()["app_title"] and not catalog()["has_work_history"]
             goal = goals.plan(first["id"], expected_revision=1).goal
             assert "index.html" in goal.tasks[0]["instruction"]
             assert not checked_source(control, goal)
@@ -219,6 +226,8 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                 assert versions["original"] is None
                 assert len(versions["older"]) == i - 1
                 if i == 1:
+                    # The first delivery has no goal link, and its goal is still PLANNED.
+                    assert catalog()["has_work_history"]
                     v1 = task.id
                     second = dict(draft, continue_from=v1, objective="给原来的结果加搜索", idempotency_key="second")
                     assert post("goals", dict(second, repository="local/wrong"))[0] >= 400
@@ -242,6 +251,17 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     assert post(create, request) == (200, result)
                     assert project_versions(goals, reg, identity)["current"]["commit_sha"] == delivery.commit_sha
             assert store.count_tasks() == 2 and len(inspected) == 3
+
+            # Both real deliveries are now outside the page. Only a new, unrelated draft is visible.
+            for i in range(99):
+                control.create_goal(title="other", objective="other", repository="other/repo", idempotency_key=f"p{i}")
+            newest = control.create_goal(title="new", objective="new", repository=identity, idempotency_key="new")
+            store._conn.execute("UPDATE platform_goals SET created_at='2020-01-01' WHERE id IN (?,?)",
+                                (first["id"], goal.id))
+            page, total, _ = control.list_goals_page(limit=100)
+            assert total == 102 and [g.id for g in page if g.repository == identity] == [newest.id]
+            assert catalog()["has_work_history"]
+            assert project_versions(goals, reg, identity)["current"]["commit_sha"] == delivery.commit_sha
         finally:
             server.shutdown()
             worker.join(timeout=3)

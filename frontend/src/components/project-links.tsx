@@ -20,11 +20,9 @@ export function projectDestination(project: RegisteredProject) {
 export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject[]) {
   const projects = localProjects(catalog).filter(project => {
     if (!project.offlineApp) return true;
-    const history = goals.filter(goal => goal.repository === project.repository);
-    // An offline seed with only unstarted requests belongs under recent
-    // goals. Don't offer to run it, or hide an app outside the current page.
-    return history.length === 0 ? Boolean(project.appTitle)
-      : history.some(goal => !needsReview(goal) || goal.local_source || goal.task_links?.length);
+    // The catalog spans all pages. The page also covers work started since the last catalog read.
+    return project.hasWorkHistory || goals.some(goal => goal.repository === project.repository
+      && (!needsReview(goal) || goal.local_source || goal.task_links?.length));
   });
   const ids = new Set(projects.map(project => project.repository));
   const recent = new Map<string, number>();

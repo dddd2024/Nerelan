@@ -30,6 +30,7 @@ import { PermissionsPanel } from "@/components/permissions-panel";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { usePublishTask } from "@/hooks/use-task";
+import { taskDiskHoldLine } from "@/lib/disk-status";
 import { cn } from "@/lib/cn";
 import { displayObjective, displayTitle } from "@/lib/display-title";
 import { taskActionCopy, taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
@@ -213,6 +214,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   }
 
   const stop = rawStop(displayTask);
+  const diskWait = displayTask.backendStatus === "QUEUED" && !displayTask.blocker && !displayTask.savedCommit
+    && platformStatus.isSuccess && !platformStatus.isPaused
+    ? taskDiskHoldLine(platformStatus.data.coordinator?.disk, [displayTask.id]) : "";
   const state = stop
     ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
     : runStateStyle(displayTask.state);
@@ -512,6 +516,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <h1 title={displayTitle(displayTask.title, 300)} className={cn("text-[20px] font-medium leading-7 text-ra-text", isDesktop ? "break-words" : "truncate")}>
           {displayTitle(displayTask.title)}
         </h1>
+        {diskWait && <p role="status" data-testid="disk-status" className="mt-2 text-sm text-ra-status-warning">{diskWait}</p>}
         {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
           <p className="mt-2 text-sm text-ra-text-secondary">
             {taskReviewNotice()}

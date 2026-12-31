@@ -93,7 +93,7 @@ it("excludes unused offline workspaces before limiting recent projects or search
   }));
   vi.spyOn(projectClient, "fetchProjectCatalog").mockResolvedValue({
     canChooseLocal: false,
-    projects: [...hidden, { ...projects[1], offlineApp: true, appTitle: "账单比较" }],
+    projects: [...hidden, { ...projects[1], offlineApp: true, appTitle: "账单比较", hasWorkHistory: true }],
   });
   const user = userEvent.setup();
   renderWithProviders(<ConversationPanel open onClose={vi.fn()} />);

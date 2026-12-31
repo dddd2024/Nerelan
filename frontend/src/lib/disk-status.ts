@@ -22,5 +22,10 @@ export function diskHoldLine(disk: Disk): string {
 
 /** A host-wide hold is not evidence that a particular task is waiting. */
 export function taskDiskHoldLine(disk: Disk, queued: string[]): string {
-  return disk?.hold && queued.some(id => disk.waiting_task_ids?.includes(id)) ? diskHoldLine(disk) : "";
+  if (!disk?.hold || !queued.length) return "";
+  const known = disk.waiting_task_ids ?? [];
+  if (queued.some(id => known.includes(id))) return diskHoldLine(disk);
+  return disk.waiting_task_count > known.length
+    ? "磁盘空间不足，部分任务暂停启动。等待名单不完整，无法确认当前任务是否受影响。释放空间至 " + gb(disk.resume_gb) + " 后自动恢复。"
+    : "";
 }

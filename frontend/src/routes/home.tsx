@@ -306,7 +306,7 @@ export function HomePage() {
           canChooseLocal ? "sm:pt-[clamp(3rem,26vh,17rem)]" : "sm:pt-[clamp(4rem,20vh,12rem)]")}>
           <h1 className={canChooseLocal ? "sr-only" : "mb-5 text-[26px] font-medium leading-tight tracking-[-0.02em] text-ra-text sm:text-[30px]"}>新建目标</h1>
           {composer}
-          {coordinatorStatus}
+          {(!canChooseLocal || statusQuery.isError) && coordinatorStatus}
           {(statusQuery.isError || statusQuery.isPending) && <ReadFeedback query={statusQuery} label="平台状态" />}
           {(!canChooseLocal || resetSignal !== "暂无重置信息") && <p
             data-testid="home-reset-signal"

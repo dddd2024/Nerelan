@@ -68,7 +68,7 @@ export function TasksPage() {
       error={error}
       onRetry={() => void refetch()}
       queueHold={taskDiskHoldLine(platform.isSuccess && !platform.isPaused ? platform.data.coordinator?.disk : null,
-        filtered?.filter(t => !t.savedCommit && t.state === "WAITING_FOR_OWNER" && !t.blocker).map(t => t.id) ?? [])}
+        filtered?.filter(t => (!t.backendStatus || t.backendStatus === "QUEUED") && !t.savedCommit && t.state === "WAITING_FOR_OWNER" && !t.blocker).map(t => t.id) ?? [])}
     />
   );
   if (local) return (

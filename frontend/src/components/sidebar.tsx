@@ -398,7 +398,8 @@ export function Sidebar({
   const footer = (
     <>
       <DailyVersion host={platformQuery.data?.daily} unavailable={platformQuery.isError} collapsed={collapsed} />
-      {!collapsed && (platformQuery.data || platformQuery.isError) && host.tone !== "ok" ? (
+      {!collapsed && (platformQuery.data || platformQuery.isError) && host.tone !== "ok" &&
+        (!desktopHome || platformQuery.isError || platformQuery.data?.coordinator.last_error) ? (
         <div
           data-testid="sidebar-host-status"
           data-tone={host.tone}

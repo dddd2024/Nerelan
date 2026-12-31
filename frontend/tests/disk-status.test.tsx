@@ -1,6 +1,8 @@
 import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { MemoryRouter, Routes, Route } from "react-router";
+import { TaskDetailPage } from "@/routes/task-detail";
+import { renderWithProviders } from "./test-utils";
+import { describe, expect, it, vi } from "vitest";
 import { TaskInbox } from "@/components/task-inbox";
 import { UnattendedStatus } from "@/components/unattended-status";
 import { diskFreeLine, diskHoldLine, taskDiskHoldLine } from "@/lib/disk-status";
@@ -77,4 +79,35 @@ describe("disk status", () => {
     view.rerender(inbox(""));
     expect(screen.getByTestId("section-queued")).toHaveTextContent("执行窗口开启后会自动派发");
   });
+});
+
+it("distinguishes a 51st possible wait from a confirmed wait and clears upon recovery", () => {
+  const ids = Array.from({ length: 50 }, (_, i) => String(i));
+  const full = { ...held, waiting_task_ids: ids, waiting_task_count: 51 };
+  expect(taskDiskHoldLine(full, ["49"])).toBe(diskHoldLine(full));
+  expect(taskDiskHoldLine(full, ["50"])).toContain("无法确认");
+  expect(taskDiskHoldLine({ ...full, waiting_task_count: 50 }, ["50"])).toBe("");
+  expect(taskDiskHoldLine({ ...full, hold: false }, ["49"])).toBe("");
+  expect(taskDiskHoldLine(full, [])).toBe("");
+});
+
+it("shows one confirmed hold on a direct task URL", async () => {
+  vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/platform/status") return Response.json(status(held, false));
+    if (path === "/api/tasks/a") return Response.json({ id: "a", status: "QUEUED", frontend_task: {
+      id: "a", title: "准备清单", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch",
+    } });
+    return Response.json({});
+  });
+  try {
+    renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
+      { initialEntries: ["/tasks/a"] });
+    expect(await screen.findByTestId("disk-status")).toHaveTextContent(diskHoldLine(held));
+    expect(screen.getAllByText(/磁盘空间不足/)).toHaveLength(1);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

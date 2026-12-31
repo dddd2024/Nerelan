@@ -587,14 +587,9 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 try:
                     reg_path = self._project_registry_path()
                     entries = list_project_workspaces(reg_path)
-                    titles = {}
-                    if any(entry.validation_profile == "offline_html" for entry in entries):
-                        # Keep the first request as the label, even after later edits.
-                        with self.store._lock:
-                            titles = dict(self.store._conn.execute(
-                                "SELECT repository,substr(title,1,64) FROM platform_goals WHERE rowid IN "
-                                "(SELECT min(rowid) FROM platform_goals WHERE repository LIKE 'local/nerelan-app-%' "
-                                "GROUP BY repository)"))
+                    from .local_apps import app_catalog_history
+                    history = app_catalog_history(self.store) if any(
+                        entry.validation_profile == "offline_html" for entry in entries) else {}
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
@@ -604,7 +599,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         "registry_path": str(reg_path),
                         "can_choose_local": self.project_picker is not None,
                         "projects": [{**entry.to_dict(), "validation_label": entry.validation_label,
-                                      **({"app_title": titles.get(entry.repository, "")}
+                                      **({"app_title": history.get(entry.repository, ("", False))[0],
+                                          "has_work_history": history.get(entry.repository, ("", False))[1]}
                                          if entry.validation_profile == "offline_html" else {})}
                                      for entry in entries],
                     },

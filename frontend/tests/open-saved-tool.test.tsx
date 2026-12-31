@@ -33,10 +33,19 @@ function host(read: () => Response | Promise<Response>, saved = current) {
   return calls;
 }
 
-it("keeps a registered tool outside the first 100 goals without exposing an unnamed seed", () => {
-  const goals = Array.from({ length: 100 }, (_, i) => ({ repository: "other/" + i } as import("@/lib/platform-client").PlatformGoal));
-  const seed = { ...tool, repository: "local/seed", appTitle: "" };
-  expect(splitProjects(goals, [tool, seed]).projects).toEqual([tool]);
+it("keeps earlier work beyond 100 goals even when only its new draft is visible", () => {
+  const saved = { ...tool, hasWorkHistory: true };
+  const draft = { repository: tool.repository, status: "DRAFT", task_links: [] };
+  const page = [draft, ...Array.from({ length: 99 }, (_, i) => ({ repository: "other/" + i }))] as import("@/lib/platform-client").PlatformGoal[];
+  const { projects, remaining } = splitProjects(page, [saved]);
+  expect(projects).toEqual([saved]);
+  expect(remaining).toContain(draft);
+  expect(splitProjects([], [saved]).projects).toEqual([saved]);
+});
+
+it("does not promote a titled draft-only seed outside the page", () => {
+  const seed = { ...tool, hasWorkHistory: false };
+  expect(splitProjects([], [seed]).projects).toEqual([]);
 });
 
 it("opens the latest checked offline delivery on demand without dispatching or preloading", async () => {
