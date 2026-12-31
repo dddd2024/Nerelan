@@ -22,6 +22,8 @@ import {
   type StartGoalInput,
 } from "@/lib/goal-start-operation";
 import { projectVersionsKey } from "@/lib/project-client";
+import { BINDINGS_QUERY_KEY } from "@/hooks/use-model-access";
+import type { Binding } from "@/schemas/model-access";
 
 export function usePlatformStatus() {
   return useQuery({
@@ -240,8 +242,15 @@ function useGoalSubmission(submit: typeof startGoal) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: StartGoalInput) => submit(input),
-    onSuccess: (goal) => {
+    onSuccess: (goal, input) => {
       seedGoalReadCaches(queryClient, goal);
+      // Saving with the desktop default can create a binding on the host.
+      // Discard a pre-save list (even one still loading) before review mounts.
+      if (goal.status === "DRAFT" && goal.executor_kind === "codex" && !input.bindingRef && goal.binding_ref
+          && !queryClient.getQueryData<Binding[]>(BINDINGS_QUERY_KEY)?.some(binding =>
+            binding.executorId === "codex" && binding.enabled && binding.bindingId === goal.binding_ref)) {
+        void queryClient.resetQueries({ queryKey: BINDINGS_QUERY_KEY, exact: true });
+      }
       void queryClient.setQueryData(["goals"], (previous: unknown) => {
         const list = Array.isArray(previous) ? previous : [];
         const existing = list.findIndex((entry) => entry && entry.id === goal.id);

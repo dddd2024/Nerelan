@@ -2,6 +2,9 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Route, Routes, useLocation } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ApprovalsPage } from "@/routes/approvals";
+import { getDefaultModelControlClient } from "@/lib/model-control-client";
 import { HomePage } from "@/routes/home";
 import { CLIENT_CREDENTIAL_MISSING } from "@/lib/http-errors";
 import { renderWithProviders } from "./test-utils";
@@ -13,6 +16,7 @@ function ReviewLocation() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   window.localStorage.clear();
@@ -152,6 +156,9 @@ it("saves an offline desktop request and reopens it from home without starting e
     default_branch: "main", validation_profile: "offline_html", app_title: "离线清单" };
   const writes: { path: string; body: Record<string, unknown> }[] = [];
   const goals: Record<string, unknown>[] = [];
+  const bindings = vi.spyOn(getDefaultModelControlClient(), "listBindings").mockImplementation(async () => goals.length
+    ? [{ bindingId: "codex-auto-first", name: "Codex", modelId: "local", executorId: "codex", connectionId: "c", enabled: true }]
+    : []);
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const path = new URL(url).pathname;
     if (init?.method === "POST") {
@@ -159,22 +166,29 @@ it("saves an offline desktop request and reopens it from home without starting e
       writes.push({ path, body });
       if (path === "/api/projects/create-app") return Response.json({ project: app, validation_label: "离线网页" });
       if (path !== "/api/goals") throw new Error("unexpected write");
-      const goal = { ...body, title: body.objective, id: "saved-one", revision: 1, status: "DRAFT", task_links: [] };
+      const goal = { ...body, title: body.objective, id: "saved-one", revision: 1, status: "DRAFT", task_links: [],
+        binding_ref: "codex-auto-first", tasks: [], acceptance_criteria: [] };
       goals.push(goal);
       return Response.json(goal, { status: 201 });
     }
     if (path === "/api/platform/status") return Response.json({
       desktop_assistants: { codex: "managed_login_ready" }, autonomy: {}, coordinator: { enabled: true },
     });
-    if (path === "/api/projects") return Response.json({ projects: goals.length ? [app] : [], can_choose_local: true });
+    if (path === "/api/projects") return Response.json({ projects: writes.length ? [app] : [], can_choose_local: true });
     if (path === "/api/goals") return Response.json({ goals });
+    if (path === "/api/goals/saved-one") return Response.json(goals[0]);
     return Response.json([]);
   });
   const open = () => renderWithProviders(
-    <Routes>
-      <Route path="/" element={<HomePage />} />
-      <Route path="/approvals" element={<ReviewLocation />} />
-    </Routes>,
+    // Keep the catalog cached across navigation as in the installed client.
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: {
+      retry: false, refetchOnWindowFocus: false, staleTime: Infinity,
+    } } })}>
+      <Routes>
+        <Route path="/" element={<HomePage />} />
+        <Route path="/approvals" element={<><ReviewLocation /><ApprovalsPage /></>} />
+      </Routes>
+    </QueryClientProvider>,
   );
   const user = userEvent.setup();
   const first = open();
@@ -182,11 +196,14 @@ it("saves an offline desktop request and reopens it from home without starting e
   const save = await screen.findByRole("button", { name: "存草稿" });
   expect(save).toBeDisabled();
   await user.type(screen.getByLabelText("描述最终目标"), "对比两份本机清单");
+  expect(bindings).toHaveBeenCalledOnce();
   await user.click(save);
   await screen.findByText("?goal=saved-one");
+  await waitFor(() => expect(screen.getByTestId("approval-plan-button")).toBeEnabled());
+  expect(bindings).toHaveBeenCalledTimes(2);
   expect(writes.map(write => write.path)).toEqual(["/api/projects/create-app", "/api/goals"]);
   expect(writes[1].body).toMatchObject({
-    objective: "对比两份本机清单", executor_kind: "codex", orchestration_mode: "single", repository: app.repository,
+    objective: "对比两份本机清单", executor_kind: "codex", binding_ref: "", orchestration_mode: "single", repository: app.repository,
   });
   first.unmount();
   window.sessionStorage.clear();
