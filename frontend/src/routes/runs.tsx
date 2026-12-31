@@ -31,7 +31,7 @@ import {
 } from "@/lib/platform-client";
 import { useGoal } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
-import { runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
+import { dispatchInactive, runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
 import { displayTitle } from "@/lib/display-title";
 import { cleanIssueTitle, taskTitle } from "@/lib/goal-view";
 import { modelChoice, tidyDetail } from "@/lib/run-explain";
@@ -1010,6 +1010,12 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           </p>
         ) : null}
       </section>
+      {run.status === "QUEUED" && run.dispatch_wait === "quota_capacity" ? (
+        <p className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation("dispatch_quota_wait")}</p>
+      ) : null}
+      {(run.status === "QUEUED" || run.status === "INTERRUPTED") && run.dispatch_wait && dispatchInactive(run.dispatch_wait) ? (
+        <p className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.dispatch_wait)}</p>
+      ) : null}
       {run.failure_classification ? <p title={run.failure_classification} data-testid={`run-failure-${run.task_id}`} className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation(run.failure_classification)}</p> : null}
       {run.budget?.stop_reason ? <p title={run.budget.stop_reason} data-testid={`run-stop-reason-${run.task_id}`} className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.budget.stop_reason)}</p> : null}
       <RunDetail run={run} open={open} />

@@ -67,7 +67,7 @@ describe("task inbox", () => {
   });
 
   it("says the host's next action in Chinese", () => {
-    expect(taskActionCopy("Waiting for executor dispatch")).toBe("排队中，正在等待安排任务");
+    expect(taskActionCopy("Waiting for executor dispatch")).toBe("等待系统安排执行，无需重复提交");
     expect(taskActionCopy("Owner review; functional acceptance evidence still required")).toBe("请查看改动，确认功能是否符合要求");
   });
 
@@ -75,7 +75,7 @@ describe("task inbox", () => {
     localStorage.setItem(UI_LOCALE_STORAGE_KEY, "en");
     try {
       expect(taskActionCopy("Waiting for executor dispatch")).toBe(runtimeExplanation("Waiting for executor dispatch"));
-      expect(taskActionCopy("Waiting for executor dispatch", "zh-CN")).toBe("排队中，正在等待安排任务");
+      expect(taskActionCopy("Waiting for executor dispatch", "zh-CN")).toBe("等待系统安排执行，无需重复提交");
     } finally {
       localStorage.removeItem(UI_LOCALE_STORAGE_KEY);
     }

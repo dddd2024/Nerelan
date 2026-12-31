@@ -71,6 +71,6 @@ describe("disk status", () => {
     const view = render(inbox(diskHoldLine(held)));
     expect(screen.getByTestId("section-queued")).toHaveTextContent("磁盘空间不足，暂停启动新任务");
     view.rerender(inbox(""));
-    expect(screen.getByTestId("section-queued")).toHaveTextContent("执行窗口开启后会自动派发");
+    expect(screen.getByTestId("section-queued")).toHaveTextContent("等待系统安排，开始时间未定");
   });
 });

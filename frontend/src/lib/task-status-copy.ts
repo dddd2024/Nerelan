@@ -6,7 +6,10 @@ import { runtimeExplanation } from "@/lib/runtime-labels";
 const HOST_ACTIONS: Record<string, string> = {
   "Check assistant": "请检查登录状态或换个助手",
   "Check available quota before continuing": "请先查看账户额度，恢复后再继续",
-  "Waiting for executor dispatch": "排队中，正在等待安排任务",
+  "Check quota before dispatch": "可查看账户额度，等待系统重新检查",
+  "Review linked goal": "查看关联目标和已有记录",
+  "Check run history for recovery options": "请查看运行记录，确认能否恢复",
+  "Waiting for executor dispatch": "等待系统安排执行，无需重复提交",
   "Executor running": "正在执行",
   "Owner review of functionally validated result": "功能检查已通过，等你审查",
   "Owner review; functional acceptance evidence still required": "请查看改动，确认功能是否符合要求",

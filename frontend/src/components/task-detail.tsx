@@ -209,9 +209,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   }
 
   const stop = rawStop(displayTask);
-  const state = stop
-    ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
-    : runStateStyle(displayTask.state);
+  const displayState = stop ?? displayTask.state;
+  const state = runStateStyle(displayState);
   const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
@@ -257,7 +256,6 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     "FAILED_TERMINAL",
     "BLOCKED",
     "BLOCKED_EXTERNAL",
-    "INTERRUPTED",
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
   const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
@@ -447,7 +445,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
               aria-label={state.label}
-              title={stop ?? runtimeTitle(displayTask.state)}
+              title={runtimeTitle(displayState)}
             />
           </div>
           <div className="flex items-center gap-2 min-w-0">
@@ -476,7 +474,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
         <div className="flex items-center gap-2 flex-wrap">
           <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
-            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
+            <span title={runtimeTitle(displayState)}>{state.label}</span>
           </Badge>
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}

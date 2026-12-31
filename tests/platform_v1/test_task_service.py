@@ -2749,6 +2749,113 @@ def test_run_detail_recovery_blocker(task_server, monkeypatch, scenario, reason,
         assert final.failure_classification == "ambiguous_external_operation"
 
 
+@pytest.mark.parametrize("case", ["held", "different_binding", "refreshed", "catalog_changed",
+                                  "unreadable", "cancelled", "other_reason"])
+def test_queued_quota_hold_has_one_read_only_explanation_before_dispatch(task_server, case, monkeypatch):
+    import time
+    from test_quota_reservation import quota_evidence, quota_need
+    from test_unattended_coordinator import _budget_window
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    control = server.RequestHandlerClass.control_store
+    window = _budget_window(_legacy_fixture_autonomy(store), policy_id="quota-view", max_tokens=0, reservation=0)
+    task = store.create_task(title="Wait before first claim", executor_kind="opencode", binding_ref="chosen")
+    control.prepare_quota_admission(task_id=task.id, binding_ref="chosen", account_ref="a",
+                                    evidence=quota_evidence(used=99, now=time.time()), need=quota_need())
+    with pytest.raises(TaskStoreError, match="QUOTA_WAIT"):
+        control.claim_task(window_id=window.id, task_id=task.id, owner="test", lease_ms=60000)
+    verdict = control.quota_hold(task.id)
+    assert verdict["reason"] == "quota_capacity"
+    verdict["internal_note"] = "do-not-publish-this-quota-detail"
+    if case == "different_binding":
+        store._conn.execute("UPDATE tasks SET binding_ref='new-model' WHERE id=?", (task.id,))
+    elif case == "cancelled":
+        store.cancel_queued_task(task.id)
+    elif case == "catalog_changed":
+        monkeypatch.setattr(control, "_catalog_hold_current", lambda *args: False)
+    elif case == "other_reason":
+        verdict["reason"] = "pool_rpm_limit"
+    store._conn.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
+                        ("[]" if case == "unreadable" else json.dumps(verdict), task.id))
+    if case == "refreshed":
+        control.prepare_quota_admission(task_id=task.id, binding_ref="chosen", account_ref="a",
+                                        evidence=quota_evidence(used=1, now=time.time()), need=quota_need())
+        assert control.quota_hold(task.id) is None
+    before = store._conn.total_changes
+    replies = []
+    for path in ("/api/tasks", "/api/tasks/" + task.id, "/api/runs", "/api/runs/" + task.id):
+        status, body = _req(base, "GET", path)
+        assert status == 200 and "do-not-publish-this-quota-detail" not in json.dumps(body)
+        replies.append(body)
+    expected = "CANCELLED" if case == "cancelled" else "QUEUED"
+    for row in (replies[0]["tasks"][0], replies[1], replies[2]["runs"][0], replies[3]):
+        assert row["status"] == expected
+        if "frontend_task" in row:
+            assert (row["frontend_task"]["blocker"] == "dispatch_quota_wait") == (case == "held")
+            assert (row["frontend_task"]["nextAction"] == "Check quota before dispatch") == (case == "held")
+        else:
+            assert (row.get("dispatch_wait") == "quota_capacity") == (case == "held")
+        assert not row.get("failure_classification")
+    assert store._conn.total_changes == before
+    assert not store._conn.execute("SELECT 1 FROM platform_coordinator_claims").fetchone()
+    assert not store._conn.execute("SELECT 1 FROM platform_budget_reservations").fetchone()
+
+
+@pytest.mark.parametrize(("goal_state", "window_state", "task_state", "reason"), [
+    ("BLOCKED", "STOPPED", "QUEUED", "dispatch_goal_blocked"),
+    ("RUNNING", "BLOCKED", "QUEUED", "dispatch_window_inactive"),
+    ("RUNNING", "EXPIRED", "QUEUED", "dispatch_window_inactive"),
+    ("RUNNING", "expired_by_clock", "QUEUED", "dispatch_window_inactive"),
+    ("SUPERSEDED", "ACTIVE", "INTERRUPTED", "dispatch_goal_ended"),
+    ("SUPERSEDED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("COMPLETED", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("repair", "ACTIVE", "QUEUED", "quota_capacity"),
+    ("new_revision", "ACTIVE", "QUEUED", "dispatch_goal_ended"),
+    ("RUNNING", "ACTIVE", "QUEUED", "quota_capacity"),
+    ("RUNNING", "ACTIVE", "INTERRUPTED", None),
+])
+def test_waiting_rows_follow_their_own_goal_revision_and_window(
+    task_server, goal_state, window_state, task_state, reason,
+):
+    from test_run_read_model import _seed_goal_with_task
+    from test_unattended_coordinator import _budget_window
+
+    base, server = task_server
+    store, control = server.RequestHandlerClass.store, server.RequestHandlerClass.control_store
+    window = _budget_window(_legacy_fixture_autonomy(store), policy_id="history", max_tokens=0, reservation=0)
+    goal, task = _seed_goal_with_task(control, store, "dispatch")
+    conn = store._conn
+    if goal_state == "repair":
+        conn.execute("UPDATE platform_goal_task_links SET plan_task_id='conflict-repair:fixture' WHERE task_id=?", (task.id,))
+        goal_state = "COMPLETED"
+    conn.execute("UPDATE tasks SET status=?,executor_kind='opencode',binding_ref='held' WHERE id=?", (task_state, task.id))
+    conn.execute("UPDATE platform_goals SET status=?,revision=?,window_id=? WHERE id=?",
+                 ("RUNNING" if goal_state == "new_revision" else goal_state,
+                  2 if goal_state == "new_revision" else 1, window.id, goal.id))
+    if window_state == "expired_by_clock":
+        conn.execute("UPDATE platform_autonomous_windows SET expires_at='2020-01-01T00:00:00Z' WHERE id=?", (window.id,))
+    else:
+        conn.execute("UPDATE platform_autonomous_windows SET status=? WHERE id=?", (window_state, window.id))
+    conn.execute("INSERT INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,"
+                 "small_task,safety_buffer,verdict_json) VALUES (?,'held','a','{}','{}',0,10,?)",
+                 (task.id, json.dumps({"decision": "quota_wait", "reason": "quota_capacity"})))
+    before = conn.total_changes
+    for path in ("/api/tasks", "/api/tasks/" + task.id, "/api/runs", "/api/runs/" + task.id):
+        code, body = _req(base, "GET", path)
+        assert code == 200
+        row = body["tasks"][0] if path == "/api/tasks" else body["runs"][0] if path == "/api/runs" else body
+        assert row["status"] == task_state
+        if "frontend_task" in row:
+            assert row["frontend_task"]["blocker"] == ("dispatch_quota_wait" if reason == "quota_capacity" else reason or "")
+        else:
+            assert row.get("dispatch_wait") == reason
+    assert conn.total_changes == before
+    assert store.get_task(task.id).status == task_state
+    assert control.quota_hold(task.id)["reason"] == "quota_capacity"
+
+
 def test_new_read_model_routes_fail_closed_on_unknown_paths(task_server) -> None:
     base, _ = task_server
     status, _ = _req(base, "GET", "/api/inbox/extra/segments")

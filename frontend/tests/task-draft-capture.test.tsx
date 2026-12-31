@@ -117,6 +117,17 @@ it.each([["INTERRUPTED", "已中断"], ["CANCELLED", "已取消"]])("unmounts an
   expect(calls.every(x => x.startsWith("GET "))).toBe(true);
 }, 7000);
 
+it("uses the host queue status in the detail label and tooltip", async () => {
+  const data = detail("QUEUED", []);
+  Object.assign(data.frontend_task, { state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch" });
+  await open(data);
+  const header = screen.getByTestId("task-detail-header");
+  expect(header).toHaveTextContent("排队中");
+  expect(header).not.toHaveTextContent("等待 Owner");
+  expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("等待系统安排执行，无需重复提交");
+  expect(within(header).getByLabelText("排队中").getAttribute("title")).toContain("QUEUED");
+});
+
 it("keeps the normal completed list without a native capture receipt", async () => {
   await open(detail("READY_FOR_REVIEW"));
   const panel = await screen.findByTestId("changes-panel");
