@@ -76,6 +76,7 @@ export function useDeliverLocal() {
     onSettled: async (_receipt, _error, { taskId, repository }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["delivery-status", taskId] }),
+        queryClient.invalidateQueries({ queryKey: ["goals"] }),
         queryClient.invalidateQueries({ queryKey: ["tasks", taskId] }),
         queryClient.invalidateQueries({ queryKey: projectVersionsKey(repository), exact: true }),
       ]);

@@ -60,6 +60,17 @@ describe("TasksPage authoritative task-state convergence", () => {
     vi.useRealTimers();
   });
 
+  it("keeps checked local saves in recent history and unreviewed tasks actionable", () => {
+    const saved = { ...makeTask("READY_FOR_HUMAN"), savedCommit: "a".repeat(40) };
+    taskQuery.data = [saved, { ...makeTask("READY_FOR_HUMAN"), id: "other" }];
+    renderWithProviders(<TasksPage />, { initialEntries: ["/tasks"] });
+    expectSectionCount("section-needs-attention", 1);
+    expectSectionCount("section-recent", 1);
+    expect(within(screen.getByTestId("section-recent")).getByText("本机保存版 · aaaaaaaa")).toBeVisible();
+    expect(screen.getByTestId("task-card-other")).toHaveTextContent("等待人工审查");
+    expect(saved.state).toBe("READY_FOR_HUMAN");
+  });
+
   it("polls while a visible task is running, then stops after Owner-attention truth arrives", () => {
     taskQuery.data = [makeTask("RUNNING")];
     const view = renderWithProviders(<TasksPage />, { initialEntries: ["/tasks"] });

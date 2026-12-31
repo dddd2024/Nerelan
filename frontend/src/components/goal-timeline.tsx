@@ -8,7 +8,7 @@ import type {
   PlatformRunActivityEvent,
   PlatformTimelineStep,
 } from "@/lib/platform-client";
-import { humanCommand } from "@/lib/goal-view";
+import { humanCommand, savedGoal } from "@/lib/goal-view";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { eventDetail, failureText, meaningfulEvents } from "@/lib/run-explain";
 import { activityCategoryLabel } from "@/lib/run-vocabulary";
@@ -133,7 +133,9 @@ export function mergeTimelineSteps(goal: PlatformGoal, timeline?: PlatformGoalTi
       binding_ref: link.binding_ref, failure: link.failure ?? null, events: [], events_total: 0,
       events_truncated: false, changed_files: [], validation: null, live: null,
     }];
+    const saved = savedGoal(goal);
     return {
+      ...(saved && saved.taskId === withCurrent.at(-1)?.task_id && { local_save: saved }),
       plan_task_id: link.plan_task_id, title: link.title, status: link.status,
       functional_validation: link.functional_validation, publication: link.publication,
       publication_blocked: link.publication_blocked, attempts: withCurrent,

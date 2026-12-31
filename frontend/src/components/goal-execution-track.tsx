@@ -331,7 +331,8 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
   const rows = steps.map((step, index) => {
     const attempt = step.attempts.at(-1);
     const raw = attempt?.status ?? step.status;
-    const status = rawLabel(raw);
+    const status = step.local_save && raw === "READY_FOR_REVIEW"
+      ? { label: "已保存到本机", tone: "done" } : rawLabel(raw);
     const events = observations(attempt, cutoff)
       .filter(event => ledger.get(eventKey(event))?.time === Date.parse(event.timestamp))
       .sort((a,b) => Date.parse(a.timestamp)-Date.parse(b.timestamp) || batch(a)-batch(b) || (a.id < b.id ? -1 : 1));
@@ -468,7 +469,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
         </div>
         <div className="track-summary" aria-live="polite">
           {active.length > 0 && <span className="track-summary-live"><Radio size={13} aria-hidden="true"/> {active.length} 个有新活动</span>}
-          {completed.length > 0 && <span>{completed.length}/{rows.length} 步执行结束，待审查</span>}
+          {completed.length > 0 && <span>{completed.length}/{rows.length} 步执行结束{completed.every(row => row.step.local_save) ? "，已保存" : "，待审查"}</span>}
           {demoCompleted.length > 0 && <span>{demoCompleted.length} 步演示结束</span>}
           {stopped.length > 0 && <span className="text-ra-status-error">{stopped.length} 步停止</span>}
           {onCollapse && <button type="button" className="track-collapse" ref={collapseRef} aria-expanded="true" aria-controls="goal-track-content" onClick={onCollapse} title="收起执行轨迹" aria-label="收起执行轨迹"><ChevronUp size={18} aria-hidden="true"/></button>}

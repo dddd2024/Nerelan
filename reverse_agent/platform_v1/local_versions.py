@@ -31,6 +31,35 @@ def _passed_checks(receipt: dict) -> bool:
         isinstance(v, dict) and type(v.get("returncode")) is int and v["returncode"] == 0 for v in checks)
 
 
+def recorded_goal_save(task, goal_id: str) -> dict | None:
+    """The checked Save recorded for this task, never a claim about the current Git tree.
+
+    TaskStore already filtered private/incomplete receipt chains in the same
+    snapshot. Do not touch Git, re-run checks or send file paths on a poll.
+    """
+    if not any(item.get("category") == "LocalDelivery" for item in task.evidence_refs):
+        return None
+    try:
+        receipt = _delivery_receipt(task)
+    except RepositoryWorkspaceError:
+        return None
+    if receipt.get("goal_id") != goal_id or not _passed_checks(receipt):
+        return None
+    result = {"commit_sha": receipt["commit_sha"]}
+    if receipt.get("validation_profile") == "offline_html":
+        checks = receipt["validations"]
+        rows = checks[0].get("trials")
+        if (len(checks) != 1 or not isinstance(rows, list) or not 0 < len(rows) <= 20
+                or not all(isinstance(row, dict) and row.get("state") in ("passed", "untested")
+                           and all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 240
+                                   for k in ("name", "detail")) for row in rows)
+                or rows[0]["state"] != "passed"):
+            return None
+        passed = sum(row["state"] == "passed" for row in rows)
+        result["trials"] = {"passed": passed, "untested": len(rows) - passed}
+    return result
+
+
 def _saved_version(task, registry: Path, version: str) -> tuple[Path, str]:
     entry = load_project_workspaces(registry).get(task.repository)
     if not entry or entry.mode != "local":
