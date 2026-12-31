@@ -36,6 +36,13 @@ function isSpeech(event: PlatformRunActivityEvent) {
   return event.type === "EXECUTOR_PROGRESS" && event.progress_kind === "text";
 }
 
+export function isCodexPlaceholder(event: PlatformRunActivityEvent): boolean {
+  return event.type === "EXECUTOR_PROGRESS" && event.category === "DIAGNOSTIC"
+    && event.title === "Codex" && event.description === "Codex activity"
+    && !event.progress_kind && !event.command && !event.test && !event.path && !event.tool_phase
+    && !event.evidence_ref && !event.command_summary;
+}
+
 /** Shorten the launcher's absolute path in Windows progress notes only.
  * Keep the command, truncation and original run evidence, without inferring an outcome. */
 export function goalObservation(event: PlatformRunActivityEvent): string {
@@ -45,7 +52,7 @@ export function goalObservation(event: PlatformRunActivityEvent): string {
   }
   if (event.type !== "EXECUTOR_PROGRESS" || event.category !== "DIAGNOSTIC"
       || event.progress_kind === "text" || event.progress_kind === "stream" || event.path || event.test) return detail;
-  if (event.title === "Codex" && detail === "Codex activity") return "收到 Codex 活动记录";
+  if (isCodexPlaceholder(event)) return "收到 Codex 活动记录";
   const shell = /^"[a-z]:[\\/][^"\r\n]*[\\/](?:pwsh|powershell)\.exe"\s+-Command\s+/i;
   return detail.replace(shell, "PowerShell · ");
 }
