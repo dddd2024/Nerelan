@@ -16,6 +16,7 @@ it("shows the running revision separately from the latest accepted one after rol
   const props = { client: current, collapsed: false, unavailable: false };
   const view = render(<DailyVersion {...props} host={{ running: current, latest: next }} />);
   const label = screen.getByLabelText("日常版 · 版本不同");
+  expect(screen.getByTestId("daily-version")).toHaveAttribute("data-daily-ready", current);
   expect(label).toHaveTextContent("当前运行aaaaaaaa");
   expect(label).toHaveTextContent("最新已验收bbbbbbbb");
   await user.click(label);
@@ -24,6 +25,7 @@ it("shows the running revision separately from the latest accepted one after rol
   view.rerender(<DailyVersion {...props} host={{ running: current, latest: current }} />);
   expect(screen.getByLabelText("日常版 · 已是最新")).toBeInTheDocument();
   view.rerender(<DailyVersion {...props} host={{ running: current, latest: current }} unavailable />);
+  expect(screen.getByTestId("daily-version")).not.toHaveAttribute("data-daily-ready");
   expect(screen.getByLabelText("日常版 · 连接中断")).not.toHaveTextContent("已是最新");
 });
 
@@ -33,6 +35,7 @@ it("does not declare a mismatched, absent or malformed host current", () => {
   const view = render(ui(null));
   for (const running of [null, next, "invalid"]) {
     view.rerender(ui(running));
+    expect(screen.getByTestId("daily-version")).not.toHaveAttribute("data-daily-ready", current);
     expect(screen.getByLabelText("日常版 · 版本未核对")).toHaveTextContent("当前运行待核对");
     expect(screen.queryByText("已是最新")).toBeNull();
   }

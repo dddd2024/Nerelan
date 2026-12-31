@@ -112,7 +112,12 @@ def test_native_child_environment_excludes_credentials_and_debug_loaders(monkeyp
     assert key not in environment and TOKEN not in environment.values()
 
 
-def test_only_private_stdin_receives_client_capability(monkeypatch):
+@pytest.mark.parametrize("daily", [None, "b" * 40])
+def test_only_private_stdin_receives_client_capability(monkeypatch, daily):
+    if daily:
+        monkeypatch.setenv("VITE_NERELAN_DAILY_SHA", daily)
+    else:
+        monkeypatch.delenv("VITE_NERELAN_DAILY_SHA", raising=False)
     captured = {}
     finished = threading.Event()
     class FakeProcess:
@@ -134,6 +139,7 @@ def test_only_private_stdin_receives_client_capability(monkeypatch):
     try:
         client.start(TOKEN)
         packet = json.loads(process.stdin.getvalue())
+        assert packet.get("daily_sha") == daily
         assert packet["capability"] == TOKEN
         assert TOKEN not in json.dumps(captured) and TOKEN not in repr(client)
         assert captured["options"]["close_fds"] is True

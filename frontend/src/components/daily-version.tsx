@@ -22,7 +22,8 @@ export function DailyVersion({ client = dailyClient, host, unavailable, collapse
   const label = unavailable ? "连接中断" : !host ? "正在核对" :
     !matched ? "版本未核对" : !latest ? "验收记录未知" : current ? "已是最新" : "版本不同";
   return (
-    <details className="group relative" data-testid="daily-version">
+    <details className="group relative" data-testid="daily-version"
+      data-daily-ready={matched && latest ? running : frontend && running && !matched ? "mismatch" : undefined}>
       <summary aria-label={"日常版 · " + label} title="查看日常版版本与更新方式"
         className="cursor-pointer list-none rounded-lg p-2 hover:bg-ra-tertiary focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
         <span className={cn("flex items-center gap-2 text-sm font-medium text-ra-text", collapsed && "justify-center")}>

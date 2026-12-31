@@ -168,7 +168,9 @@ class TrustedClient:
                 env=client_environment(), close_fds=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
+            daily = os.environ.get("VITE_NERELAN_DAILY_SHA")
             packet = json.dumps({
+                **({"daily_sha": daily} if daily is not None else {}),
                 "frontend_url": self._frontend, "task_api_url": self._api,
                 "capability": capability,
             }, separators=(",", ":")).encode("utf-8") + b"\n"
