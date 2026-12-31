@@ -16,29 +16,6 @@ interface TaskInboxProps {
   queueHold?: string;
 }
 
-function groupTasks(items: Task[]) {
-  // Only the local receipt changes the grouping. Keep the raw states,
-  // order, and queue policy for every other task.
-  const tasks = items.filter(task => !task.savedCommit);
-  // A queued task waits for a window to dispatch it, not for the Owner: it gets
-  // its own folded group, so 需要你处理 lists only what the Owner can act on.
-  const queuedOnly = (t: Task) => t.state === "WAITING_FOR_OWNER" && !t.blocker;
-  const needsAttention = tasks.filter(
-    (t) => t.state === "READY_FOR_HUMAN" || (t.state === "WAITING_FOR_OWNER" && !queuedOnly(t)),
-  );
-  const queued = tasks.filter(queuedOnly);
-  const running = tasks.filter((t) => t.state === "RUNNING");
-  const recent = tasks.filter(
-    (t) =>
-      t.state !== "WAITING_FOR_OWNER" &&
-      t.state !== "READY_FOR_HUMAN" &&
-      t.state !== "RUNNING",
-  );
-
-  const history = new Set(recent);
-  return { needsAttention, queued, running, recent: items.filter(task => task.savedCommit || history.has(task)) };
-}
-
 /**
  * OpenHands HomeScreen / RecentConversations adaptation.
  *
@@ -92,7 +69,32 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
     );
   }
 
-  const { needsAttention, queued, running, recent } = groupTasks(tasks);
+  // Local delivery is independent of the original execution state. Keep
+  // the incoming order for history even when saves interleave with failures.
+  const saved = tasks.filter(task => task.savedCommit);
+  const position = new Map(tasks.map((task, index) => [task, index]));
+  if (saved.length) tasks = tasks.filter(task => !task.savedCommit);
+
+  // A queued task waits for a window to dispatch it, not for the Owner: it gets
+  // its own folded group, so 需要你处理 lists only what the Owner can act on.
+  const queuedOnly = (t: Task) => t.state === "WAITING_FOR_OWNER" && !t.blocker;
+  const needsAttention = tasks.filter(
+    (t) => t.state === "READY_FOR_HUMAN" || (t.state === "WAITING_FOR_OWNER" && !queuedOnly(t)),
+  );
+  const queued = tasks.filter(queuedOnly);
+  const running = tasks.filter((t) => t.state === "RUNNING");
+  const recent = tasks.filter(
+    (t) =>
+      t.state !== "WAITING_FOR_OWNER" &&
+      t.state !== "READY_FOR_HUMAN" &&
+      t.state !== "RUNNING",
+  );
+
+  if (saved.length) {
+    recent.push(...saved);
+    recent.sort((a, b) => position.get(a)! - position.get(b)!);
+  }
+
   return (
     <div data-testid="task-inbox" className="space-y-6">
       <Section
