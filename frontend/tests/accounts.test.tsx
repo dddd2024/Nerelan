@@ -93,6 +93,32 @@ describe("Accounts page", () => {
     expect(within(row).getByText("数据过期")).toBeInTheDocument();
   });
 
+  it("marks an expired local percentage as historical and never promises its reset", async () => {
+    const reading = account({ health: "STALE", dispatchable: false, headroom_pct: 88, next_reset_at: 1 });
+    mount(pool({ source: "observations", accounts: [reading],
+      summary: { total_accounts: 1, dispatchable_accounts: 0, cooling_accounts: 0, best_headroom_pct: null, earliest_capacity_at: 1 } }));
+    const row = await screen.findByTestId("pool-account-codex");
+    expect(within(row).getByText("数据过期")).toBeVisible();
+    expect(within(row).getByText("上次读数 88%")).toBeVisible();
+    expect(within(row).getAllByRole("cell")[2]).toHaveTextContent("未知");
+    expect(row).not.toHaveTextContent("即将");
+    expect(screen.getByTestId("pool-next-capacity")).toHaveTextContent("未知");
+    expect(reading.headroom_pct).toBe(88);
+  });
+
+  it("keeps a fresh zero and its reset separate from an unknown account", async () => {
+    const future = Date.now() / 1000 + 3600;
+    mount(pool({ accounts: [
+      account({ health: "EXHAUSTED", dispatchable: false, headroom_pct: 0, next_reset_at: future }),
+      account({ provider: "another", health: "UNKNOWN", dispatchable: false, headroom_pct: 65 }),
+    ], summary: { total_accounts: 2, dispatchable_accounts: 0, best_headroom_pct: null, cooling_accounts: 0, earliest_capacity_at: future } }));
+    expect(await screen.findByTestId("pool-account-codex")).toHaveTextContent("0%");
+    expect(screen.getByTestId("pool-next-capacity")).not.toHaveTextContent("未知");
+    const row = screen.getByTestId("pool-account-another");
+    expect(within(row).getAllByRole("cell")[2]).toHaveTextContent("未知");
+    expect(row).not.toHaveTextContent("65%");
+  });
+
   it("marks accounts that never reach admission as observed only", async () => {
     mount(pool({ accounts: [account({ provider: "workbuddy", admission_evidence: false })] }));
     expect(within(await screen.findByTestId("pool-account-workbuddy")).getByText("仅观测")).toBeInTheDocument();

@@ -86,6 +86,24 @@ class TestAlertRules:
         assert codes(alerts) == [("pool_no_usable_account", "pool")]
         assert alerts[0].severity == "critical"
 
+    def test_expired_local_readings_do_not_predict_a_quota_wait(self):
+        pool = monitor(stored_statuses=lambda: [status("one", AccountHealth.STALE, headroom=88),
+                                                status("two", AccountHealth.UNKNOWN, headroom=None)])
+        view = pool.refresh()
+        alert, = view["alerts"]["active"]
+        assert (alert["code"], alert["severity"], alert["subject"]) == ("pool_no_usable_account", "critical", "pool")
+        assert "当前余量未知" in alert["detail"] and "等待额度恢复" not in alert["detail"]
+        assert view["summary"]["dispatchable_accounts"] == 0
+        assert view["summary"]["best_headroom_pct"] is None
+        assert any(account["headroom_pct"] == 88 for account in view["accounts"])
+
+    @pytest.mark.parametrize("health", ["EXHAUSTED", "ABNORMAL"])
+    def test_a_known_unusable_account_is_not_described_as_only_missing_data(self, health):
+        pool = {"source": "observations", "accounts": [
+            row("old", dispatchable=False, health="STALE"), row("current", dispatchable=False, health=health)]}
+        alert = next(a for a in evaluate_alerts(pool, {}, config(), now=NOW) if a.code == "pool_no_usable_account")
+        assert "当前余量未知" not in alert.detail and alert.severity == "critical"
+
     def test_low_capacity_follows_the_configured_threshold(self):
         pool = {"source": "magpie", "accounts": [row("a"), row("b", dispatchable=False)]}
         assert codes(evaluate_alerts(pool, {}, config(), now=NOW)) == [("pool_capacity_low", "pool")]
