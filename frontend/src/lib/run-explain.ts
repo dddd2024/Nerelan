@@ -65,11 +65,15 @@ export function eventDetail(event: PlatformRunActivityEvent): string {
 }
 
 /** Adjacent rows that say the same thing (same title, category and detail) become one row with a count. */
-export function collapseRepeats<T extends { event: PlatformRunActivityEvent; key: string }>(rows: T[]) {
+export function collapseRepeats<T extends { event: PlatformRunActivityEvent; key: string }>(
+  rows: T[],
+  canGroup?: (a: PlatformRunActivityEvent, b: PlatformRunActivityEvent) => boolean,
+) {
   const out: Array<T & { repeats: number }> = [];
   for (const row of rows) {
     const previous = out[out.length - 1];
-    if (previous && previous.event.title === row.event.title && previous.event.category === row.event.category
+    if (previous && (!canGroup || canGroup(previous.event, row.event))
+        && previous.event.title === row.event.title && previous.event.category === row.event.category
         && eventDetail(previous.event) === eventDetail(row.event)) {
       previous.repeats += 1;
     } else {

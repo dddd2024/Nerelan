@@ -9,9 +9,9 @@
 import { quotaResetKey, quotaResetText } from "@/lib/quota-reset";
 import type { ThreadMessageLike } from "@assistant-ui/react";
 import type { PlatformGoal, PlatformRunActivityEvent, PlatformTimelineAttempt, PlatformTimelineStep } from "@/lib/platform-client";
-import { checkSummary, mergeTimelineSteps, hostRetried, cleanSpeech } from "@/components/goal-timeline";
+import { checkSummary, goalObservation, isCodexPlaceholder, mergeTimelineSteps, hostRetried, cleanSpeech } from "@/components/goal-timeline";
 import { statusFor } from "@/components/goal-progress";
-import { eventDetail, failureText, meaningfulEvents, modelName } from "@/lib/run-explain";
+import { collapseRepeats, eventDetail, failureText, meaningfulEvents, modelName } from "@/lib/run-explain";
 import { objectiveText, stepTitle } from "@/lib/goal-view";
 import type { PlatformGoalTimeline } from "@/lib/platform-client";
 
@@ -91,7 +91,13 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
   const stopEventId = attempt.failure?.event_id;
   const coveredReason = reason && !superseded && stopEventId && latestReason
     && latestReason.id === stopEventId && latestReason.task_id === attempt.task_id ? latestReason : undefined;
-  for (const event of meaningfulEvents(attempt.events)) {
+  // Fold only identical, detail-free notices. Two truncated commands may
+  // look the same yet describe different actions, so keep both of them.
+  const rows = meaningfulEvents(attempt.events).map(event => ({ event, key: event.id }));
+  for (const { event, repeats } of collapseRepeats(rows, (a, b) =>
+    isCodexPlaceholder(a) && isCodexPlaceholder(b) && a.task_id === b.task_id
+    && a.agent_id === b.agent_id && a.agent?.agent_id === b.agent?.agent_id && a.role === b.role
+    && a.stage === b.stage && a.status === b.status)) {
     if (speech(event)) {
       const text = cleanSpeech(event.description);
       // A lone "…" (often a mis-decoded ellipsis) says nothing.
@@ -106,7 +112,9 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
         parts.push({ type: "data-note", id: event.id, data: { text: `执行受阻：${detail}` } });
       }
     } else if (event.category === "DIAGNOSTIC") {
-      parts.push({ type: "data-note", id: event.id, data: { text: eventDetail(event) || event.title } });
+      parts.push({ type: "data-note", id: event.id, data: repeats > 1
+        ? { text: "收到 " + repeats + " 条 Codex 活动记录", taskId: attempt.task_id }
+        : { text: goalObservation(event) } });
     } else if (TOOL_CATEGORIES.has(String(event.category)) || event.type === "EXECUTOR_PROGRESS") {
       const args: ToolArgs = { category: String(event.category), detail: eventDetail(event) || event.title };
       parts.push({ type: "tool-call", toolCallId: event.id, toolName: String(event.category).toLowerCase(), args, result: "done" });
