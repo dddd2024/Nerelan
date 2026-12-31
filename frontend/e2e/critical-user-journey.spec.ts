@@ -1,7 +1,7 @@
 import { type Page } from "@playwright/test";
 import { test, expect, open, settle } from "./fixtures";
 
-const GOAL_TITLE = "Playwright provider-free critical journey";
+const GOAL_TITLE = "在文件列表中按名称搜索，清空后恢复全部文件";
 // Cancellation uses the fixture's separate queued Run. The new default Goal
 // intentionally has one bounded Task, matching the actual Goal planner.
 const QUEUED_TASK_ID = "task-demo-queued";
@@ -25,6 +25,11 @@ async function navigateFromShell(page: Page, destination: "首页" | "设置" | 
 }
 
 test("completes one provider-free critical user journey end to end", async ({ appPage }) => {
+  const apiPaths: string[] = [];
+  appPage.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/api/")) apiPaths.push(pathname);
+  });
   await open(appPage, "/");
   await settle(appPage);
 
@@ -36,19 +41,15 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   await navigateFromShell(appPage, "首页");
   await expect(appPage.getByTestId("platform-home")).toBeVisible();
 
-  await appPage.evaluate((title) => {
-    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
-      objective: title,
-      repository: "dddd2024/Nerelan",
-      executorKind: "deterministic_fixture",
-      teamMode: false,
-      bindingRef: "",
-      autonomyHours: 2,
-      operationId: "e2e-critical-journey-op-1",
-      confirmed: false,
-    }));
-  }, GOAL_TITLE);
+  await expect(appPage).toHaveTitle(/^演示模式 · /);
+  const request = appPage.getByRole("textbox", { name: "描述最终目标" });
+  await request.fill(GOAL_TITLE);
+  const model = appPage.getByRole("combobox", { name: "模型", exact: true });
+  await model.selectOption("coding-default");
   await appPage.reload();
+  await expect(request).toHaveValue(GOAL_TITLE);
+  await expect(model).toHaveValue("coding-default");
+  await expect(appPage.getByRole("combobox", { name: "供应商" })).toHaveValue("coding-binding");
   await appPage.getByRole("button", { name: "创建并审阅目标" }).click();
   await expect(appPage.getByTestId("approval-goal-detail")).toBeVisible();
   const goalId = new URL(appPage.url()).searchParams.get("goal");
@@ -64,6 +65,12 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   await expect(appPage.getByRole("heading", { name: GOAL_TITLE })).toBeVisible();
   expect(new URL(appPage.url()).searchParams.get("goal")).toBe(goalId);
   const currentExecution = appPage.getByTestId("current-execution-section");
+  const stage = currentExecution.getByTestId("goal-execution-stage");
+  await expect(stage.getByRole("link", { name: "查看第 1 步运行记录" })).toBeInViewport();
+  await expect(currentExecution.getByTestId("thread-user-message")).toContainText(GOAL_TITLE);
+  if (appPage.viewportSize()!.width >= 1024) {
+    await expect.poll(() => stage.evaluate(el => el.clientHeight)).toBeLessThan(120);
+  }
   await expect(currentExecution.getByTestId("thread-assistant-message").first()).toBeVisible({ timeout: 12_000 });
 
   // On wide screens, expand the goal's step details to reach its runs; narrow screens use the shell.
@@ -109,4 +116,5 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   await expect(appPage.getByTestId("platform-home")).toBeVisible();
   await appPage.getByTestId("recent-goals-section").getByRole("button", { name: new RegExp(GOAL_TITLE) }).click();
   await expect(appPage.getByRole("heading", { name: GOAL_TITLE })).toBeVisible();
+  expect(apiPaths).toEqual([]);
 });
