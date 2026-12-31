@@ -176,7 +176,15 @@ def test_stale_background_or_wrong_store_never_reused(installed, monkeypatch):
         with pytest.raises(launcher.Refused):
             d.status()
     launcher.atomic(d.state / "trusted_host_meta.json", meta)
+    attempts = []
+    monkeypatch.setattr(d, "verify_listeners", lambda reveal_client=0: attempts.append(reveal_client))
+    launcher.atomic(d.state / "trusted_host_meta.json", {**meta, "client_ui_ready": True, "client_process_pid": 421})
     assert d.status()["running"] == a
+    d.running(a, reveal=True)
+    assert attempts == [0, 421]
+    launcher.atomic(d.state / "trusted_host_meta.json", {**meta, "client_ui_ready": False, "client_process_pid": 421})
+    d.running(a, reveal=True)
+    assert attempts[-1] == 0
 
     def foreign_listener():
         raise launcher.Refused("unknown process")

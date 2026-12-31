@@ -170,7 +170,7 @@ class Daily:
             data["accepted"].append(sha)
             atomic(self.record, data)
 
-    def running(self, sha):
+    def running(self, sha, *, reveal=False):
         connected = []
         for port in PORTS:
             with socket.socket() as s:
@@ -191,12 +191,16 @@ class Daily:
                 and [record["metadata"][k] for k in ("frontend_url", "task_api_url", "model_control_url")] == urls
                 and [meta["task_api_url"], meta["model_control_url"]] == urls[1:],
                 "运行版本或数据目录不匹配。未复用或停止原服务。")
-        self.verify_listeners()
+        if reveal and meta.get("client_ui_ready") and type(meta.get("client_process_pid")) is int:
+            self.verify_listeners(meta["client_process_pid"])
+        else:
+            self.verify_listeners()
         return meta
 
-    def verify_listeners(self):
+    def verify_listeners(self, reveal_client=0):
         checked = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                  "-File", str(Path(__file__).with_name("Nerelan-start.ps1")), "-VerifyListeners"],
+                                  "-File", str(Path(__file__).with_name("Nerelan-start.ps1")), "-VerifyListeners",
+                                  "-RevealClient", str(reveal_client)],
                                  cwd=self.repo, env=self.env, capture_output=True, timeout=30,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         require(checked.returncode == 0, "无法确认端口属于日常版。未复用或停止其他服务。")
@@ -228,7 +232,7 @@ class Daily:
             db.execute("SELECT 1 FROM tasks LIMIT 1")
             db.execute("SELECT 1 FROM platform_goals LIMIT 1")
         self.service("up", data["selected"], data["accepted"][-1])
-        meta = self.running(data["selected"])
+        meta = self.running(data["selected"], reveal=bool(data["running"]))
         require(meta and meta.get("client_ui_ready") and self.checkout() == data["selected"],
                 "未能核对客户端与后台版本。请勿开始任务。")
 

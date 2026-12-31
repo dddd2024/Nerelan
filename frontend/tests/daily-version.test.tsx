@@ -15,7 +15,7 @@ it("shows the running revision separately from the latest accepted one after rol
   const user = userEvent.setup();
   const props = { client: current, collapsed: false, unavailable: false };
   const view = render(<DailyVersion {...props} host={{ running: current, latest: next }} />);
-  const label = screen.getByLabelText("日常版 · 有新版");
+  const label = screen.getByLabelText("日常版 · 版本不同");
   expect(label).toHaveTextContent("当前运行aaaaaaaa");
   expect(label).toHaveTextContent("最新已验收bbbbbbbb");
   await user.click(label);

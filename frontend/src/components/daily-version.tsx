@@ -20,7 +20,7 @@ export function DailyVersion({ client = dailyClient, host, unavailable, collapse
   const matched = running && running === frontend;
   const current = matched && running === latest;
   const label = unavailable ? "连接中断" : !host ? "正在核对" :
-    !matched ? "版本未核对" : !latest ? "验收记录未知" : current ? "已是最新" : "有新版";
+    !matched ? "版本未核对" : !latest ? "验收记录未知" : current ? "已是最新" : "版本不同";
   return (
     <details className="group relative" data-testid="daily-version">
       <summary aria-label={"日常版 · " + label} title="查看日常版版本与更新方式"
