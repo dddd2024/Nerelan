@@ -1,7 +1,6 @@
 import {
   ArrowUp,
   ChevronDown,
-  FolderOpen,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
@@ -16,6 +15,7 @@ import {
   formatProviderOptionLabel,
   groupBindingsByModel,
 } from "@/lib/model-binding-groups";
+import { DEFAULT_PROJECT, ProjectTarget } from "@/components/project-target";
 import { localProjects } from "@/lib/project-client";
 
 interface SavedGoal { id: string; review: boolean }
@@ -39,6 +39,7 @@ interface UnconfirmedDesktopChoice {
 }
 
 interface GoalComposerDraft extends StartGoalInput {
+  newTool?: boolean;
   desktopChoice?: boolean;
   unconfirmedDesktopChoice?: UnconfirmedDesktopChoice;
   confirmed: boolean;
@@ -86,7 +87,7 @@ function bindingOptionLabel(binding: {
 function freshDraft(): GoalComposerDraft {
   return {
     objective: "",
-    repository: "dddd2024/Nerelan",
+    repository: DEFAULT_PROJECT,
     executorKind: "opencode",
     teamMode: true,
     // An unpinned team lets the system route each task to a model.
@@ -140,6 +141,7 @@ function readDraft(): GoalComposerDraft {
       operationId: parsed.operationId,
       confirmed: parsed.confirmed,
       teamMode: parsed.teamMode === true,
+      ...(parsed.newTool === true && { newTool: true }),
       desktopChoice: parsed.desktopChoice === true,
       ...(parsed.unconfirmedDesktopChoice !== undefined && { unconfirmedDesktopChoice: parsed.unconfirmedDesktopChoice }),
     };
@@ -243,7 +245,7 @@ export function GoalComposer({
   renderSubmissionError,
   compact = false,
   assistantStatus,
-  placeholder = "让 Nerelan 做点什么…",
+  placeholder,
   focusKey,
 }: GoalComposerProps) {
   const [draft, setDraft] = useState<GoalComposerDraft>(readDraft);
@@ -423,7 +425,14 @@ export function GoalComposer({
   const objectiveLength = draft.objective.trim().length;
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
-  const needsAssistant = Boolean(selectedLocalProject?.offlineApp && !draft.desktopChoice);
+  const newTool = draft.newTool === true;
+  const folderError = !newTool && picker.isError;
+  const canCreate = showAssistants && projectsQuery.canChooseLocal;
+  const needsAssistant = newTool
+    ? !canCreate || !draft.desktopChoice || draft.teamMode || isOpenCode
+    : selectedLocalProject?.offlineApp && !draft.desktopChoice;
+  const projectUnavailable = !newTool && draft.repository.startsWith("local/")
+    && !projectsQuery.data?.some(project => project.repository === draft.repository);
   // A rejected or unconfirmed native choice must not fall through to the previous route, even after remount.
   const unconfirmedChoice = draft.unconfirmedDesktopChoice;
   const choiceFailed = assistant.isError || Boolean(unconfirmedChoice);
@@ -434,7 +443,7 @@ export function GoalComposer({
   const saving = busy || restoredSave?.operationId === draft.operationId;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
-    repositoryReady &&
+    repositoryReady && !projectUnavailable && !folderError &&
     !bindingMissing && !choiceFailed && !signedOut && !selectedExecutorUnavailable &&
     !saving && !selecting;
 
@@ -455,6 +464,8 @@ export function GoalComposer({
       ? assistant.isPending
         ? "正在确认执行器…"
         : `执行器切换尚未确认（${unconfirmedChoice.executor === "codex" ? "Codex" : "Claude Code"}），请重新选择执行器。`
+    : newTool && !canCreate ? "请在桌面版连接本机服务后创建工具。"
+    : projectUnavailable ? "暂时无法确认项目，请检查本机连接或重新选择文件夹。"
     : needsAssistant ? "请选择执行器（Codex 或 Claude Code）。"
     : objectiveLength === 0
       ? null
@@ -466,10 +477,10 @@ export function GoalComposer({
           ? "仓库需要写成 owner/name 的形式。"
           : null;
 
-  function pickProject(create: boolean) {
+  function pickProject() {
     if (busy || selecting || pickingRef.current) return;
     pickingRef.current = true;
-    picker.mutate(create ? draftRef.current.operationId : undefined, {
+    picker.mutate(undefined, {
       onSuccess: (project) => {
         if (project) editDraft({ repository: project.repository });
       },
@@ -554,6 +565,19 @@ export function GoalComposer({
     });
   }
 
+  async function submitTool(input: StartGoalInput) {
+    // The host reuses this operation's empty seed after a lost response. Never
+    // dispatch to the previous project or launch after leaving this draft.
+    const project = await picker.mutateAsync(input.operationId);
+    if (!project?.offlineApp || project.mode !== "local" || !project.repository.startsWith("local/nerelan-app-")) {
+      throw new Error("未能确认新工具的保存位置，尚未启动。请重试。");
+    }
+    if (!textareaRef.current || draftRef.current.operationId !== input.operationId) {
+      throw new Error("需求已切换，尚未启动。请确认当前内容后再开始。");
+    }
+    return onSubmit({ ...input, repository: project.repository });
+  }
+
   const form = (
     <form
       className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
@@ -574,7 +598,7 @@ export function GoalComposer({
         setSubmissionError(null);
         let saved: SavedGoal | void;
         try {
-          const promise = onSubmit(submitted);
+          const promise = newTool ? submitTool(submitted) : onSubmit(submitted);
           savingDrafts.set(submitted.operationId, promise);
           saved = await promise;
         } catch (error) {
@@ -591,7 +615,7 @@ export function GoalComposer({
         if (clearSavedDraft(submitted.operationId) && saved) onSaved?.(saved);
       }}
     >
-      <div className="px-3 pt-3">
+      <div className={showAssistants ? "px-3 py-3 [&_textarea]:min-h-28" : "px-3 pt-3"}>
         <label htmlFor="goal-objective" className="sr-only">
           描述最终目标
         </label>
@@ -610,31 +634,33 @@ export function GoalComposer({
             event.preventDefault();
             if (ready && !draftRef.current.unconfirmedDesktopChoice) event.currentTarget.form?.requestSubmit();
           }}
-          placeholder={placeholder}
-          rows={compact ? 1 : 2}
+          placeholder={placeholder ?? (newTool ? "想做什么工具？写下它要处理的内容和你想看到的结果…"
+            : showAssistants ? "描述想改的地方，以及怎样才算做好…" : "让 Nerelan 做点什么…")}
+          rows={compact ? 1 : showAssistants ? 4 : 2}
+          readOnly={newTool && picker.isPending}
           className="block max-h-48 min-h-9 w-full resize-none overflow-y-auto bg-transparent px-2 py-2 text-[16px] leading-6 text-ra-text placeholder:text-ra-text-tertiary focus:outline-none"
         />
 
       </div>
-      {showAssistants && (
-        <DesktopAssistants
-          status={assistantStatus ?? {}}
-          executors={usableExecutors}
-          selected={
-            !unconfirmedChoice && draft.desktopChoice
-            && usableExecutors.some((item) => item.id === draft.executorKind)
-            && (draft.executorKind === "opencode" || draft.executorKind === "codex" || Boolean(draft.bindingRef))
-              ? draft.executorKind
-              : undefined
-          }
-          disabled={busy || selecting}
-          pending={assistant.isPending ? assistant.variables : undefined}
-          error={assistant.error}
-          onChoose={chooseExecutor}
-        />
-      )}
       <div className="flex flex-wrap items-center gap-2 border-t border-ra-border/60 px-3 py-2.5">
-        {!compact && isOpenCode && (
+        {showAssistants && (
+          <DesktopAssistants inline
+            status={assistantStatus ?? {}}
+            executors={newTool ? usableExecutors.filter(item => item.id !== "opencode") : usableExecutors}
+            selected={
+              !unconfirmedChoice && draft.desktopChoice
+              && usableExecutors.some((item) => item.id === draft.executorKind)
+              && (draft.executorKind === "opencode" || draft.executorKind === "codex" || Boolean(draft.bindingRef))
+                ? draft.executorKind
+                : undefined
+            }
+            disabled={busy || selecting}
+            pending={assistant.isPending ? assistant.variables : undefined}
+            error={assistant.error}
+            onChoose={chooseExecutor}
+          />
+        )}
+        {!compact && !newTool && isOpenCode && (
           <>
             <ComposerSelect
               id="goal-composer-model-select"
@@ -756,22 +782,6 @@ export function GoalComposer({
             ))}
           </ComposerSelect>
         )}
-        {!compact && projectsQuery.canChooseLocal && (
-          <button type="button" disabled={busy || selecting}
-            aria-label="选择本地项目"
-            title={selectedLocalProject ? selectedLocalProject.repoDir : draft.repository}
-            className="inline-flex min-h-9 max-w-[160px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
-            onClick={() => pickProject(false)}>
-            <FolderOpen aria-hidden className="h-4 w-4 shrink-0" />
-            <span className="truncate">
-              {selectedLocalProject?.offlineApp
-                ? "离线小工具"
-                : (selectedLocalProject?.repoDir.split(/[\\/]/).pop()
-                  || draft.repository.split("/").pop()
-                  || "选择项目")}
-            </span>
-          </button>
-        )}
         <span
           data-testid="goal-composer-execution-summary"
           className={cn(
@@ -782,7 +792,7 @@ export function GoalComposer({
           )}
           title={executionSummary}
         >
-          {(!compact && !projectsQuery.canChooseLocal)
+          {newTool && !canCreate ? "新建离线工具" : !compact && !projectsQuery.canChooseLocal
             ? `${draft.repository.split("/").pop() || draft.repository}`
             : ""}
         </span>
@@ -812,16 +822,19 @@ export function GoalComposer({
               : "bg-ra-tertiary/60 text-ra-text-tertiary",
           )}
         >
-          {showAssistants && <span>{draft.teamMode || planOnly ? "下一步" : "开始"}</span>}
+          {showAssistants && <span>
+            {saving || (newTool && picker.isPending) ? "正在准备…" : draft.teamMode || planOnly ? "下一步" : "开始"}
+          </span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
 
-      {!compact && (
+      {!compact && !(newTool && isOpenCode) && (
         <p
           id="goal-composer-selector-help"
           data-testid="goal-composer-selector-help"
-          className="px-3 pb-2 text-[11px] leading-4 text-ra-text-tertiary [overflow-wrap:anywhere]"
+          className={cn("px-3 pb-2 leading-4 text-ra-text-tertiary [overflow-wrap:anywhere]",
+            showAssistants ? "text-xs" : "text-[11px]")}
         >
           {draft.teamMode
             ? draft.executorKind === "deterministic_fixture"
@@ -853,12 +866,12 @@ export function GoalComposer({
                     : "“默认”使用本地 Codex CLI 的默认模型。"}
         </p>
       )}
-      {showAssistants && selectedLocalProject?.mode === "directory" && (
+      {showAssistants && !newTool && selectedLocalProject?.mode === "directory" && (
         <p data-testid="non-git-directory-notice" className="px-3 pb-2 text-xs text-ra-text-tertiary">
           当前为普通文件夹（未启用 Git），不会向原目录写入 .git；Git 草稿与回滚功能需先启用 Git。
         </p>
       )}
-      {showAssistants && selectedLocalProject && (
+      {showAssistants && !newTool && selectedLocalProject && (
         <div className="px-3 pb-3 text-xs leading-5 text-ra-text-secondary">
           <details>
             <summary className="cursor-pointer">查看文件夹和保存前的检查</summary>
@@ -866,8 +879,11 @@ export function GoalComposer({
           </details>
         </div>
       )}
-      {picker.error ? (
-        <p role="alert" className="px-3 pb-2 text-xs text-ra-status-warning">{picker.error.message}</p>
+      {folderError && picker.error ? (
+        <p role="alert" className="px-3 pb-2 text-sm text-ra-status-warning">
+          {picker.error.message}
+          <button type="button" className="ml-2 underline" onClick={() => picker.reset()}>仍用原项目</button>
+        </p>
       ) : null}
       {planOnly && (
         <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">
@@ -883,7 +899,7 @@ export function GoalComposer({
           {blockedReason}
         </p>
       ) : null}
-      {!compact && unconfirmedChoice && draft.teamMode && draft.executorKind === "opencode" && (
+      {!compact && !newTool && unconfirmedChoice && draft.teamMode && draft.executorKind === "opencode" && (
         <div className="px-3 pb-2">
           <button
             type="button"
@@ -895,7 +911,7 @@ export function GoalComposer({
           </button>
         </div>
       )}
-      {bindingMissing ? (
+      {bindingMissing && !needsAssistant ? (
         <p
           role="status"
           data-testid="goal-composer-binding-hint"
@@ -914,7 +930,22 @@ export function GoalComposer({
   );
 
   return <>
+    {!compact && (projectsQuery.canChooseLocal || newTool) && (
+      <div className="mb-2">
+        <ProjectTarget repository={draft.repository} projects={registeredLocalProjects}
+          offline={newTool} canCreate={canCreate} disabled={busy || selecting}
+          picking={picker.isPending} onPick={pickProject}
+          onMode={next => { picker.reset(); editDraft({ newTool: next }); }}
+          onSelect={repository => { picker.reset(); editDraft({ repository }); }} />
+      </div>
+    )}
     {form}
+    {showAssistants && !planOnly && !needsAssistant && (
+      <div className="mt-3 flex flex-wrap justify-between gap-2 px-1 text-[13px] text-ra-text-secondary">
+        <span>{draft.teamMode ? "下一步先查看计划" : "开始后会使用所选账号的额度"}</span>
+        <span className="text-ra-text-tertiary">Enter {draft.teamMode ? "继续" : "开始"} · Shift + Enter 换行</span>
+      </div>
+    )}
     {submissionError?.operationId === draft.operationId && renderSubmissionError?.(submissionError.error)}
   </>;
 }

@@ -42,7 +42,11 @@ export function ProjectLinks({ projects, compact = false }: { projects: Register
               <Folder aria-hidden className={cn("shrink-0 text-ra-accent", compact ? "size-4" : "size-5")} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium">{name}</span>
-                {(!compact || duplicate) && <span className="block truncate text-xs text-ra-text-tertiary">{project.offlineApp && !duplicate ? "离线网页" : project.repoDir}</span>}
+                {(!compact || duplicate) && (
+                  <span className="block truncate text-left text-xs text-ra-text-tertiary" dir={duplicate ? "rtl" : undefined}>
+                    <bdi dir="ltr">{project.offlineApp && !duplicate ? "离线网页" : project.repoDir}</bdi>
+                  </span>
+                )}
               </span>
               {!compact && <span className="text-xs text-ra-text-secondary">版本和草稿</span>}
               <ChevronRight aria-hidden className="size-3.5 shrink-0 text-ra-text-tertiary" />

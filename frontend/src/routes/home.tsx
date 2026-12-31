@@ -177,7 +177,7 @@ export function HomePage() {
       />
     );
   }, [detailGoal, detailState?.label, singleResult, timelineQuery.data]);
-  const { data: catalog } = useRegisteredProjects();
+  const { data: catalog, canChooseLocal } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
   const localProject = projects.find(project => project.repository === detailGoal?.repository);
@@ -261,26 +261,28 @@ export function HomePage() {
   );
 
   if (!selectedId) {
+    const resetSignal = homeResetSignalLine(accountPool);
     return (
       <main
         data-testid="platform-home"
         className="flex min-h-full flex-col bg-ra-workspace"
       >
         {platform && <UnattendedStatus status={platform} quietWhenRunning />}
-        <div className="mx-auto w-full max-w-[808px] px-4 py-10 sm:px-8 sm:pt-[clamp(4rem,20vh,12rem)]">
+        <div className={cn("mx-auto w-full px-4 py-10 sm:px-8",
+          canChooseLocal ? "max-w-[848px] sm:pt-[clamp(2.5rem,11vh,7rem)]" : "max-w-[808px] sm:pt-[clamp(4rem,20vh,12rem)]")}>
           <h1 className="mb-5 text-[26px] font-medium leading-tight tracking-[-0.02em] text-ra-text sm:text-[30px]">新建目标</h1>
           {coordinatorStatus}
           {notices}
           {composer}
-          <p
+          {(!canChooseLocal || resetSignal !== "暂无重置信息") && <p
             data-testid="home-reset-signal"
             className="mt-3 px-1 text-[13px] text-ra-text-tertiary"
           >
-            {homeResetSignalLine(accountPool)}
-          </p>
+            {resetSignal}
+          </p>}
           <ProjectLinks projects={projects} />
 
-          {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
+          {((!projects.length && (!canChooseLocal || !goalsQuery.isSuccess)) || recent.length > 0 || goalsQuery.isError) && <section
             data-testid="recent-goals-section"
             aria-label="最近目标"
             className="mt-9 border-t border-ra-border pt-5"
