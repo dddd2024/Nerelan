@@ -18,6 +18,24 @@ const makeStep = (id: string, attempt?: PlatformTimelineAttempt, raw = "QUEUED")
 const roles = new Map<string,string>();
 
 describe("real execution track", () => {
+  it("keeps the single-step check and links distinct from functional acceptance", () => {
+    const step = makeStep("A", makeAttempt("a", { status: "READY_FOR_REVIEW", events: [{
+      id: "verify", task_id: "a", timestamp: stamp, category: "VERIFY", type: "VALIDATED",
+      title: "Validation result", description: "", test: { summary: "git_diff_check", status: "SUCCESS" },
+    }] }));
+    const view = (steps: PlatformTimelineStep[]) => <GoalExecutionTrack steps={steps}
+      roles={roles} hasTimeline observationFresh now={now} />;
+    const { rerender } = renderWithProviders(view([step]));
+    const track = screen.getByTestId("goal-execution-track");
+    expect(track).toHaveAttribute("data-single");
+    expect(track).toHaveTextContent("待审查");
+    expect(track).toHaveTextContent("Git 差异格式检查（git_diff_check）");
+    expect(track).not.toHaveTextContent(/Validation result|功能通过/);
+    expect(within(track).getByRole("link", { name: "查看第 1 步运行记录" })).toHaveAttribute("href", "/runs?task=a");
+    rerender(view([step, makeStep("B")]));
+    expect(track).not.toHaveAttribute("data-single");
+  });
+
   it.each([
     ["INTERRUPTED", { classification: "", message: "lease expired", detail: "" }, "查看执行记录，确认任务停在哪一步。"],
     ["INTERRUPTED", null, "查看执行记录，确认任务停在哪一步。"],
