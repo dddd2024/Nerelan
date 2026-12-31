@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { CircleCheck, ShieldCheck } from "lucide-react";
+import { CircleCheck, ClipboardList, ShieldCheck } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
 import { ErrorState } from "@/components/error-state";
@@ -109,8 +109,11 @@ function GoalDetail({
   const issue = issueRef(goal);
   const legacyApproved = goal.status === "APPROVED";
 
-  const desktopDraft = canPlan && projects.canChooseLocal && !goal.task_links?.length
-    && goal.orchestration_mode === "single" && goal.executor_kind !== "deterministic_fixture";
+  const desktopReview = projects.canChooseLocal && !goal.task_links?.length && !issue
+    && goal.orchestration_mode === "single" && goal.executor_kind !== "deterministic_fixture"
+    && (canPlan || (cardStart && goal.uses_default_plan_text && goal.tasks.length === 1));
+  const desktopDraft = desktopReview && canPlan;
+  const ReviewIcon = desktopDraft ? CircleCheck : ClipboardList;
   const planButton = canPlan && (
     <button
       type="button"
@@ -131,8 +134,8 @@ function GoalDetail({
   return (
     <section
       data-testid="approval-goal-detail"
-      className={cn("min-w-0 break-words rounded-2xl border border-ra-border",
-        desktopDraft ? "bg-ra-input p-6 shadow-[var(--ra-shadow-1)]" : "bg-ra-base p-5")}
+      className={cn("@container min-w-0 break-words rounded-2xl border border-ra-border",
+        desktopReview ? "bg-ra-input p-6 shadow-[var(--ra-shadow-1)]" : "bg-ra-base p-5")}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -143,18 +146,20 @@ function GoalDetail({
               </a>
             </p>
           ) : null}
-          {desktopDraft ? (
+          {desktopReview ? (
             <h2 className="flex items-center gap-2 text-lg font-semibold text-ra-text">
-              <CircleCheck aria-hidden className="size-5 text-ra-accent" />{editing ? "编辑需求" : "草稿已保存"}
+              <ReviewIcon aria-hidden className="size-5 text-ra-accent" />
+              {desktopDraft ? (editing ? "编辑需求" : "草稿已保存") : "确认本次需求"}
             </h2>
           ) : <h2 className="mt-0.5 text-xl font-semibold text-ra-text" title={goal.title}>{displayTitle}</h2>}
           {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
             {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
             原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
           </p>}
-          {desktopDraft ? (!editing && <p className="mt-4 max-w-prose whitespace-pre-wrap text-base leading-7 text-ra-text">
-            {goal.objective}
-          </p>) : showObjective ? (
+          {desktopReview ? ((!editing || !desktopDraft) && <div className="mt-3 max-w-[52rem] text-base leading-7 text-ra-text">
+            {goal.title && !goal.objective.startsWith(goal.title) && <p className="font-medium">{displayTitle}</p>}
+            <p className="whitespace-pre-wrap">{goal.objective}</p>
+          </div>) : showObjective ? (
             <details className="group mt-2">
               <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
                 <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
@@ -175,7 +180,7 @@ function GoalDetail({
         className="mt-3 text-xs text-ra-text-secondary"
         title={`${executionModeLabel(goal)} · ${goal.binding_ref || "default"} · ${localProject?.repoDir || goal.repository}`}
       >
-        {desktopDraft && goal.binding_ref?.startsWith("codex-auto-") ? "本机 Codex" :
+        {desktopReview && goal.binding_ref?.startsWith("codex-auto-") ? "本机 Codex" :
           <>{compactExecutorLabel(goal)} · {compactModelLabel(goal)}</>} · {projectDisplayName}
       </p>
 
@@ -191,46 +196,49 @@ function GoalDetail({
         {configurationIssue || "暂时无法开始。请确认选好了项目和助手。"}
       </p>}
 
-      {goal.status !== "DRAFT" && (
-        <div className="mt-6">
-          <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
-            当前计划
-          </p>
-          <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
+      <div className={cn(desktopReview && cardStart && !editing && "grid min-w-0 items-start gap-x-6 @min-[48rem]:grid-cols-[minmax(0,1fr)_minmax(19rem,40%)]")}>
+        <div className="min-w-0 empty:hidden">
+          {goal.status !== "DRAFT" && (
+            <div className="mt-6">
+              <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
+                当前计划
+              </p>
+              <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
+            </div>
+          )}
+
+          {goal.acceptance_criteria.length > 0 && goal.status !== "DRAFT" && (
+            <div className="mt-5">
+              <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
+                怎么确认做完了
+              </p>
+              <ul className="mt-2 space-y-2 text-sm text-ra-text-secondary">
+                {(goal.uses_default_plan_text ? [
+                  "能演示你提出的需求已经实现。",
+                  "在本次实际修改的版本上通过相关检查。",
+                  "只改允许改的文件，只做你授权的操作。",
+                ] : goal.acceptance_criteria).map((criterion) => (
+                  <li key={criterion} className="flex gap-2">
+                    <span aria-hidden="true">•</span>
+                    <span>{criterion}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {error !== null && (
+            <p
+              role="alert"
+              data-testid="approval-error"
+              className="mt-5 rounded-xl border border-ra-status-error/20 bg-ra-status-error/5 px-3 py-2 text-sm text-ra-status-error"
+            >
+              {mutationMessage(error)}
+            </p>
+          )}
         </div>
-      )}
-
-      {goal.acceptance_criteria.length > 0 && goal.status !== "DRAFT" && (
-        <div className="mt-5">
-          <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
-            怎么确认做完了
-          </p>
-          <ul className="mt-2 space-y-2 text-sm text-ra-text-secondary">
-            {(goal.uses_default_plan_text ? [
-              "能演示你提出的需求已经实现。",
-              "在本次实际修改的版本上通过相关检查。",
-              "只改允许改的文件，只做你授权的操作。",
-            ] : goal.acceptance_criteria).map((criterion) => (
-              <li key={criterion} className="flex gap-2">
-                <span aria-hidden="true">•</span>
-                <span>{criterion}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {error !== null && (
-        <p
-          role="alert"
-          data-testid="approval-error"
-          className="mt-5 rounded-xl border border-ra-status-error/20 bg-ra-status-error/5 px-3 py-2 text-sm text-ra-status-error"
-        >
-          {mutationMessage(error)}
-        </p>
-      )}
-
-      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
+        {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
+      </div>
 
       <div className="mt-6 flex flex-wrap items-end gap-3 empty:hidden">
         {!desktopDraft && planButton}

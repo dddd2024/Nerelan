@@ -166,6 +166,12 @@ export function GoalReviewEditor({ goal, busy, draftAction, onEditingChange, onC
       {mode === "configuration" ? <>
         <label className="block text-sm">{draftAction ? "需求内容" : "目标规格"}
           <textarea aria-label={draftAction ? "需求内容" : "目标规格"} className={fieldClass} value={draft.objective}
+            onKeyDown={event => {
+              if (draftAction && event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
+                event.preventDefault();
+                if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229) void save();
+              }
+            }}
             onChange={(event) => setDraft({ ...draft, objective: event.target.value })} disabled={busy} rows={draftAction ? 5 : 3} />
         </label>
         <Settings className="space-y-4">
