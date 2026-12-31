@@ -1021,6 +1021,25 @@ describe("Agent Runs page", () => {
     expect(screen.queryByTestId("run-control-task-focus-409")).not.toBeInTheDocument();
   });
 
+  it("identifies matching titles across projects without adding metadata to unique rows", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const runs = [
+      { ...httpRun("a"), title: "整理离线清单", repository: "studio/notes" },
+      { ...httpRun("b"), title: "整理离线清单", repository: "campus/notes" },
+      { ...httpRun("c"), title: "导出周报", repository: "studio/archive" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ runs })));
+    renderWithProviders(<RunsPage />);
+    for (const run of runs.slice(0, 2)) {
+      const toggle = await screen.findByTestId(`run-toggle-${run.task_id}`);
+      expect(toggle).toHaveTextContent(run.repository);
+      expect(toggle).toHaveAccessibleName(expect.stringContaining(run.repository));
+      expect(toggle).not.toHaveTextContent("ID ");
+      expect(screen.getByTestId(`run-task-detail-link-${run.task_id}`)).toHaveAttribute("href", `/tasks/${run.task_id}`);
+    }
+    expect(screen.getByTestId("run-toggle-c")).not.toHaveTextContent("studio/archive");
+  });
+
   it("distinguishes same nonempty title and state runs by public task id in name and visible id", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const sharedTitle = "同名运行任务 · 共享标题";

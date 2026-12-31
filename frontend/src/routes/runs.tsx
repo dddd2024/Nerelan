@@ -31,6 +31,7 @@ import {
 } from "@/lib/platform-client";
 import { useGoal } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
+import { taskProjectName } from "@/lib/task-project";
 import { dispatchInactive, runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
 import { displayTitle } from "@/lib/display-title";
 import { cleanIssueTitle, taskTitle } from "@/lib/goal-view";
@@ -824,7 +825,12 @@ function RunDetailContent({ run, filesLoaded, selected }: { run: PlatformAgentRu
   );
 }
 
-function RunCard({ run, selected = false, duplicate }: { run: PlatformAgentRun; selected?: boolean; duplicate: boolean }) {
+function RunCard({ run, selected = false, projects }: {
+  run: PlatformAgentRun; selected?: boolean; projects?: Map<string, number>;
+}) {
+  const project = taskProjectName(run.repository);
+  const showProject = projects && projects.size > 1;
+  const duplicate = (projects?.get(project) ?? 0) > 1;
   const [open, setOpen] = useState(selected);
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
   const currentActivity = run.current_activity;
@@ -839,9 +845,9 @@ function RunCard({ run, selected = false, duplicate }: { run: PlatformAgentRun; 
 
   return (
     <li data-testid={`run-${run.task_id}`} className="rounded-xl border border-ra-border bg-ra-base p-4">
-      <button type="button" id={`run-toggle-${run.task_id}`} data-testid={`run-toggle-${run.task_id}`} aria-expanded={open} aria-controls={`run-detail-${run.task_id}`} aria-label={runToggleAriaLabel(run)} onClick={() => setOpen((value) => !value)} className="w-full rounded-lg px-1 py-1 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+      <button type="button" id={`run-toggle-${run.task_id}`} data-testid={`run-toggle-${run.task_id}`} aria-expanded={open} aria-controls={`run-detail-${run.task_id}`} aria-label={showProject ? `${runToggleAriaLabel(run)}，${project}` : runToggleAriaLabel(run)} onClick={() => setOpen((value) => !value)} className="w-full rounded-lg px-1 py-1 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex min-w-0 items-start gap-2">{open ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" />}<div className="min-w-0"><p className="min-w-0 break-words text-sm font-medium text-ra-text" data-testid={`run-heading-${run.task_id}`}>{runHeading(run)}</p>{(duplicate || (open && !selected)) && runHasNonemptyTitle(run) && runTaskId(run) ? <p className="mt-1 min-w-0 break-all font-mono text-xs text-ra-text-tertiary" data-testid={`run-task-id-${run.task_id}`}>ID {runTaskId(run)}</p> : null}<p className="mt-1 text-xs text-ra-text-tertiary">{relativeTime(run.updated_at)}</p></div></div>
+          <div className="flex min-w-0 items-start gap-2">{open ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" />}<div className="min-w-0"><p className="min-w-0 break-words text-sm font-medium text-ra-text" data-testid={`run-heading-${run.task_id}`}>{runHeading(run)}</p>{(duplicate || (open && !selected)) && runHasNonemptyTitle(run) && runTaskId(run) ? <p className="mt-1 min-w-0 break-all font-mono text-xs text-ra-text-tertiary" data-testid={`run-task-id-${run.task_id}`}>ID {runTaskId(run)}</p> : null}<p className="mt-1 break-words text-xs text-ra-text-tertiary">{showProject && <span className="text-ra-text-secondary">{project} · </span>}{relativeTime(run.updated_at)}</p></div></div>
           <span data-testid={`run-state-${run.task_id}`} className={cn("shrink-0 rounded-full px-2.5 py-1 text-xs font-medium", toneBadge(runStateTone(runDisplayState(run)), true))} title={runtimeTitle(runDisplayState(run))}>{runStateStyle(runDisplayState(run)).label}</span>
         </div>
       </button>
@@ -1069,13 +1075,14 @@ export function RunsPage() {
     && (!requestedGoalId || selectedQuery.data.goal_id === requestedGoalId)
     ? selectedQuery.data : undefined;
   // Keep identical titles distinguishable before opening an attempt.
-  const headings = new Set(selectedRun ? [runHeading(selectedRun)] : []);
-  const duplicates = new Set<string>();
-  for (const run of visibleRuns) {
-    if (run.task_id === requestedTaskId) continue;
+  const otherRuns = visibleRuns.filter(run => run.task_id !== requestedTaskId);
+  const projectsByTitle = new Map<string, Map<string, number>>();
+  for (const run of selectedRun ? [selectedRun, ...otherRuns] : otherRuns) {
     const heading = runHeading(run);
-    if (headings.has(heading)) duplicates.add(heading);
-    headings.add(heading);
+    const project = taskProjectName(run.repository);
+    const counts = projectsByTitle.get(heading) ?? new Map<string, number>();
+    counts.set(project, (counts.get(project) ?? 0) + 1);
+    projectsByTitle.set(heading, counts);
   }
   const selectedGoalMismatch = Boolean(requestedGoalId && selectedQuery.data
     && selectedQuery.data.task_id === requestedTaskId && selectedQuery.data.goal_id !== requestedGoalId);
@@ -1147,7 +1154,7 @@ export function RunsPage() {
               指定运行不属于当前筛选的目标；可清除目标筛选后查看该运行。
             </p>
           )}
-          {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} selected duplicate={duplicates.has(runHeading(selectedRun))} /></ul>}
+          {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} selected projects={projectsByTitle.get(runHeading(selectedRun))} /></ul>}
         </section>
       )}
       {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
@@ -1181,7 +1188,7 @@ export function RunsPage() {
         )
       )}
       {runsQuery.data !== undefined && <ul className="space-y-2" data-testid="runs-list">
-        {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} duplicate={duplicates.has(runHeading(run))} />)}
+        {otherRuns.map((run) => <RunCard key={run.task_id} run={run} projects={projectsByTitle.get(runHeading(run))} />)}
         {requestedGoalId && visibleRuns.length === 0 && !requestedTaskId ? (
           <li data-testid="runs-goal-page-empty" className="rounded-2xl border border-dashed border-ra-border px-4 py-6 text-center text-sm text-ra-text-secondary">
             {hasNextPage
