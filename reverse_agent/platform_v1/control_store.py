@@ -931,8 +931,12 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_dispatch_scopes WHERE goal_id = platform_goals.id)"
                 )
             title = current.title
+            # A fresh single-task UI draft has no continuation source. The
+            # configuration guard above already rules out materialized tasks.
+            ui_draft = (configuring and current.orchestration_mode == "single"
+                        and current.idempotency_key.startswith("ui-goal-"))
             if (objective != current.objective and current.status in {"DRAFT", "PLANNED", "APPROVED"}
-                    and self.local_goal_source(goal_id)):
+                    and (ui_draft or self.local_goal_source(goal_id))):
                 # A stale generated title also reaches the executor as a separate instruction.
                 from .goal_service import GoalService
                 if title == GoalService._title_from_objective(current.objective):

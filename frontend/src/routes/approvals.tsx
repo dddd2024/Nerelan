@@ -157,7 +157,7 @@ function GoalDetail({
             原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
           </p>}
           {desktopReview ? ((!editing || !desktopDraft) && <div className="mt-3 max-w-[52rem] text-base leading-7 text-ra-text">
-            {goal.title && !goal.objective.startsWith(goal.title) && <p className="font-medium">{displayTitle}</p>}
+            {goal.title && !goal.objective.replace(/\s+/g, " ").startsWith(goal.title.replace(/\.{3}$/, "")) && <p className="font-medium">{displayTitle}</p>}
             <p className="whitespace-pre-wrap">{goal.objective}</p>
           </div>) : showObjective ? (
             <details className="group mt-2">
