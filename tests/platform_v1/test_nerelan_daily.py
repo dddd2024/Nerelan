@@ -263,3 +263,18 @@ def test_checkout_rejects_branch_with_identical_head_and_untracked_files(install
     with pytest.raises(launcher.Refused):
         d.status()
     assert (d.repo / "untracked").read_text(encoding="utf8") == "keep"
+
+
+def test_manager_keeps_upgrade_and_selected_version_visible_in_long_history():
+    from scripts.windows.NerelanDailyWindow import version_choices
+
+    catalog = [str(i) * 40 for i in range(9)]
+    before = catalog.copy()
+    rows = version_choices(catalog, catalog[2])
+    assert [row[0] for row in rows] == [catalog[8], catalog[2], *catalog[7:2:-1], *catalog[1::-1]]
+    assert rows[0][2] == "使用最新已验收版"
+    assert "已选" in rows[1][1] and rows[1][2] == "打开日常版"
+    assert rows[2][2] == "切换并打开" and rows[-1][2] == "回滚并打开"
+    assert version_choices(catalog, catalog[-1])[0][2] == "打开日常版"
+    assert len(version_choices([catalog[0]], catalog[0])) == 1
+    assert catalog == before

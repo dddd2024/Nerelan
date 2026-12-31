@@ -518,10 +518,17 @@ function Resolve-TrustedClientMetadataPath([string]$forLaunch) {
   return (Join-Path $dir "trusted_host_meta.json")
 }
 
-function Test-TrustedClientReady([string]$launchId) {
+function Test-TrustedClientReady([string]$launchId, [hashtable]$startup = $null) {
   try {
     $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId) -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($launchId -and $clientMeta.client_reopen_id -cne $launchId) { return $false }
+    # A fresh launch ID and an explicit null PID identify this launch's
+    # closed client. Missing or incomplete metadata still waits as before.
+    if ($null -ne $startup -and $launchId -and $env:VITE_NERELAN_DAILY_SHA -and
+        $clientMeta.client_ui_enabled -eq $true -and $clientMeta.client_ui_ready -eq $false -and
+        $clientMeta.PSObject.Properties['client_process_pid'] -and $null -eq $clientMeta.client_process_pid) {
+      $startup.exited = $true
+    }
     if (-not $clientMeta.client_ui_enabled -or -not $clientMeta.client_ui_ready -or -not $clientMeta.client_process_pid) { return $false }
     $clientProcess = Get-Process -Id ([int]$clientMeta.client_process_pid) -ErrorAction Stop
     if ([string]$clientProcess.StartTime.ToUniversalTime().ToFileTimeUtc() -ne [string]$clientMeta.client_process_start_filetime) { return $false }
@@ -776,8 +783,10 @@ if (-not $NoBrowser) {
   # Wait while the host process lives, up to a bound; stop at once if it exits.
   $clientReady = $false
   $clientDeadline = (Get-Date).AddSeconds($TrustedClientReadySeconds)
+  $startup = @{ exited = $false }
   while ((Get-Date) -lt $clientDeadline) {
-    if (Test-TrustedClientReady $clientReopenId) { $clientReady = $true; break }
+    if (Test-TrustedClientReady $clientReopenId $startup) { $clientReady = $true; break }
+    if ($startup.exited) { Fail-Closed "Daily client closed before confirming the running version" }
     if ($combinedProc.HasExited) { Fail-Closed "Combined trusted host exited before the trusted client was ready" }
     Start-Sleep -Milliseconds 250
   }

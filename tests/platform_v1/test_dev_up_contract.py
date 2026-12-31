@@ -1943,3 +1943,29 @@ def test_trusted_client_wait_outlasts_a_slow_startup_sweep_but_not_a_dead_host()
     assert "Test-TrustedClientReady" in loop
     # A host that died is reported at once instead of after the whole wait.
     assert "if ($combinedProc.HasExited)" in loop
+
+
+@requires_windows_powershell
+def test_initial_daily_client_exit_does_not_break_warm_reuse():
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Test-TrustedClientReady' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+function Resolve-TrustedClientMetadataPath($id) { return 'local-test' }
+function Get-Content { return ($script:meta | ConvertTo-Json) }
+$env:VITE_NERELAN_DAILY_SHA = 'a' * 40
+$meta = @{ client_reopen_id='this'; client_ui_enabled=$true; client_ui_ready=$false }
+$state = @{ exited=$false }
+if (Test-TrustedClientReady 'this' $state) { throw 'missing is not ready' }
+if ($state.exited) { throw 'incomplete receipt' }
+$meta.client_process_pid = $null
+if (Test-TrustedClientReady 'other' $state) { throw 'foreign receipt' }
+if ($state.exited) { throw 'another launch' }
+if (Test-TrustedClientReady 'this') { throw 'warm reuse still needs a live client' }
+if (Test-TrustedClientReady 'this' $state) { throw 'no process' }
+if (!$state.exited) { throw 'this launch closed' }
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    result = _run_ps(script, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
