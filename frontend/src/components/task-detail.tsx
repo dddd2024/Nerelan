@@ -218,9 +218,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const diskWait = queued
     && platformStatus.isSuccess && !platformStatus.isPaused
     ? taskDiskHoldLine(platformStatus.data.coordinator?.disk, [displayTask.id]) : "";
-  const state = stop
-    ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
-    : { ...runStateStyle(displayTask.state), ...(queued && { label: "排队中" }) };
+  const displayState = stop ?? (queued ? "QUEUED" : displayTask.state);
+  const state = runStateStyle(displayState);
   const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
@@ -269,7 +268,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     "FAILED_TERMINAL",
     "BLOCKED",
     "BLOCKED_EXTERNAL",
-    "INTERRUPTED",
+    "CANCELLED",
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
   const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
@@ -320,7 +319,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             tokens={null}
             acceptHref={goalHref}
             acceptLabel="返回原目标"
-            retryHref="/"
+            retryHref={displayState === "CANCELLED" ? undefined : "/"}
             retryLabel="换模型新开"
             backHref="/tasks"
             backLabel="返回列表"
@@ -355,7 +354,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             </p>
           </details>
         ) : null}
-      {!diskWait && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
+      {(!diskWait || displayTask.blocker === "dispatch_quota_wait") && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
         className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs"
         data-testid="task-level-one-meta"
       >
@@ -483,8 +482,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <div className="flex items-center gap-2 flex-wrap">
           {!savedVersion &&
             <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)}>
-              <span role="img" aria-label={state.label} className={cn("h-1.5 w-1.5 rounded-full", stateDotColor)} />
-              <span title={queued ? state.label : stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
+              <span role="img" aria-label={state.label} title={runtimeTitle(displayState)} className={cn("h-1.5 w-1.5 rounded-full", stateDotColor)} />
+              <span title={runtimeTitle(displayState)}>{state.label}</span>
             </Badge>}
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}

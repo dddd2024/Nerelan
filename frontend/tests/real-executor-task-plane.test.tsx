@@ -6,6 +6,7 @@ import { resetDefaultModelControlClientForTests } from "@/lib/model-control-clie
 import { renderWithProviders } from "./test-utils";
 import { useCreateTask, useTasks } from "@/hooks/use-tasks";
 import { useTask } from "@/hooks/use-task";
+import { TasksPage } from "@/routes/tasks";
 
 const FAKE_REPOS = [
   {
@@ -68,12 +69,94 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     }
   });
 
-  it("rechecks a paused detail while visible and stops after the authoritative result", async () => {
+  it("keeps interrupted and cancelled rows out of the automatic dispatch queue", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const tasks = ["QUEUED", "INTERRUPTED", "CANCELLED", "FAILED"].map((status, i) => ({
+      id: status, title: "Task " + i, status, updated_at: "2026-08-01T00:00:00Z",
+      frontend_task: {
+        id: status, state: i < 2 ? "WAITING_FOR_OWNER" : "FAILED_TERMINAL", blocker: "",
+        nextAction: status === "FAILED" ? "" : "Waiting for executor dispatch",
+      },
+    }));
+    tasks.push({ ...tasks[0], id: "held", frontend_task: {
+      ...tasks[0].frontend_task, id: "held", nextAction: "Check quota before dispatch", blocker: "dispatch_quota_wait",
+    } });
+    const methods: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      methods.push(init?.method ?? "GET");
+      return Response.json(String(url).endsWith("/api/tasks") ? { tasks } : {});
+    }));
+    renderWithProviders(<TasksPage />);
+    const queue = await screen.findByTestId("section-queued");
+    const queued = screen.getByTestId("task-card-QUEUED");
+    expect(queue).toContainElement(queued);
+    expect(queued).toHaveTextContent("排队中");
+    expect(queued).toHaveTextContent("排队中，正在等待安排任务");
+    expect(queued).not.toHaveTextContent("等待 Owner");
+    const held = screen.getByTestId("task-card-held");
+    expect(queue).toContainElement(held);
+    expect(held).toHaveTextContent("上次额度检查未通过");
+    expect(held).not.toHaveTextContent(/已因额度暂停|等待 Owner/);
+    const interrupted = screen.getByTestId("task-card-INTERRUPTED");
+    expect(queue).not.toContainElement(interrupted);
+    expect(interrupted).toHaveTextContent("已中断");
+    expect(interrupted).toHaveTextContent("确认能否恢复");
+    expect(interrupted).not.toHaveTextContent(/排队中|等待 Owner/);
+    expect(screen.getByTestId("task-card-CANCELLED")).toHaveTextContent("已取消");
+    expect(screen.getByTestId("task-card-CANCELLED")).not.toHaveTextContent(/排队中|等待安排任务/);
+    expect(queue).not.toContainElement(screen.getByTestId("task-card-CANCELLED"));
+    expect(screen.getByTestId("task-card-FAILED")).toHaveTextContent("终态失败");
+    expect(methods.every(method => method === "GET")).toBe(true);
+  });
+
+  it("keeps stopped or superseded work in history without polling an obsolete queue", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    vi.useFakeTimers();
+    const tasks = ["dispatch_goal_blocked", "dispatch_window_inactive", "dispatch_goal_ended"].map((blocker, i) => ({
+      id: "old" + i, status: i === 2 ? "INTERRUPTED" : "QUEUED", title: "Previous task",
+      frontend_task: { state: "WAITING_FOR_OWNER", blocker, nextAction: "Review linked goal" },
+    }));
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+      const path = new URL(String(url)).pathname;
+      if (path.startsWith("/api/tasks")) reads.push(path);
+      return Response.json(path === "/api/tasks" ? { tasks } : tasks.find(t => path.endsWith(t.id)) ?? {});
+    }));
+    const client = makeQueryClient();
+    const view = renderWithProviders(<TasksPage />);
+    const hook = renderHook(() => [useTask("old0"), useTask("old2")], {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(screen.queryByTestId("section-queued")).not.toBeInTheDocument();
+      const recent = screen.getByTestId("section-recent");
+      expect(recent).toHaveTextContent("目标受阻");
+      expect(recent).toHaveTextContent("执行窗口不可用");
+      expect(recent).toHaveTextContent("原计划已结束");
+      expect(recent).not.toHaveTextContent(/排队中|确认能否恢复|等待 Owner/);
+      expect(hook.result.current[0].data?.backendStatus).toBe("QUEUED");
+      expect(hook.result.current[1].data?.backendStatus).toBe("INTERRUPTED");
+      expect(reads.sort()).toEqual(["/api/tasks", "/api/tasks/old0", "/api/tasks/old2"]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+      expect(reads).toHaveLength(3);
+    } finally {
+      view.unmount();
+      hook.unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["QUOTA_WAIT", "READY_FOR_REVIEW", "READY_FOR_HUMAN"],
+    ["QUEUED", "CANCELLED", "CANCELLED"],
+  ] as const)("rechecks visible %s every 15s and stops on %s", async (status, final, resultState) => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     vi.useFakeTimers();
     const fetch = vi.fn()
-      .mockResolvedValueOnce(Response.json({ id: "paused", status: "QUOTA_WAIT", state: "QUOTA_WAIT" }))
-      .mockResolvedValueOnce(Response.json({ id: "paused", status: "READY_FOR_REVIEW", state: "READY_FOR_HUMAN" }));
+      .mockResolvedValueOnce(Response.json({ id: "paused", status, state: "WAITING_FOR_OWNER" }))
+      .mockResolvedValueOnce(Response.json({ id: "paused", status: final, state: "READY_FOR_HUMAN" }));
     vi.stubGlobal("fetch", fetch);
     const client = makeQueryClient();
     const { result, unmount } = renderHook(() => useTask("paused"), {
@@ -81,10 +164,12 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     });
     try {
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
-      expect(result.current.data?.state).toBe("QUOTA_WAIT");
+      expect(result.current.data?.state).toBe(status);
       expect(fetch).toHaveBeenCalledTimes(1);
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-      expect(result.current.data?.state).toBe("READY_FOR_HUMAN");
+      await act(async () => { await vi.advanceTimersByTimeAsync(13_999); });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(result.current.data?.state).toBe(resultState);
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
       expect(fetch).toHaveBeenCalledTimes(2);
     } finally {
