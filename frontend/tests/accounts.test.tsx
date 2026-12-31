@@ -110,7 +110,7 @@ describe("Accounts page", () => {
     const future = Date.now() / 1000 + 3600;
     mount(pool({ accounts: [
       account({ health: "EXHAUSTED", dispatchable: false, headroom_pct: 0, next_reset_at: future }),
-      account({ provider: "another", health: "UNKNOWN", dispatchable: false, headroom_pct: 65 }),
+      account({ account_ref: "other:1", provider: "another", health: "UNKNOWN", dispatchable: false, headroom_pct: 65 }),
     ], summary: { total_accounts: 2, dispatchable_accounts: 0, best_headroom_pct: null, cooling_accounts: 0, earliest_capacity_at: future } }));
     expect(await screen.findByTestId("pool-account-codex")).toHaveTextContent("0%");
     expect(screen.getByTestId("pool-next-capacity")).not.toHaveTextContent("未知");
