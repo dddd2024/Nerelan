@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router";
+import { TasksPage } from "@/routes/tasks";
 import { TaskDetailPage } from "@/routes/task-detail";
 import { renderWithProviders } from "./test-utils";
 import { describe, expect, it, vi } from "vitest";
@@ -91,17 +92,27 @@ it("distinguishes a 51st possible wait from a confirmed wait and clears upon rec
   expect(taskDiskHoldLine(full, [])).toBe("");
 });
 
-it("shows one confirmed hold on a direct task URL", async () => {
+it.each(["/tasks", "/tasks/a"])("shows one confirmed wait without requesting approval on %s", async route => {
   vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
   vi.stubGlobal("fetch", async (url: string) => {
     const path = new URL(url).pathname;
     if (path === "/api/platform/status") return Response.json(status(held, false));
-    if (path === "/api/tasks/a") return Response.json({ id: "a", status: "QUEUED", frontend_task: {
+    const task = { id: "a", status: "QUEUED", frontend_task: {
       id: "a", title: "准备清单", state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch",
-    } });
+    } };
+    if (path === "/api/tasks/a") return Response.json(task);
+    if (path === "/api/tasks") return Response.json({ tasks: [task] });
     return Response.json({});
   });
   try {
+    if (route === "/tasks") {
+      renderWithProviders(<TasksPage />, { initialEntries: [route] });
+      const section = await screen.findByTestId("section-queued");
+      expect(await screen.findByText(/磁盘空间不足/)).toHaveTextContent(diskHoldLine(held));
+      expect(section).not.toHaveTextContent("等待 Owner");
+      expect(section).toHaveTextContent("排队中");
+      return;
+    }
     renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
       { initialEntries: ["/tasks/a"] });
     expect(await screen.findByTestId("disk-status")).toHaveTextContent(diskHoldLine(held));
