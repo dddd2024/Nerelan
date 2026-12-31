@@ -193,6 +193,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
         undefined) as Task["executor"],
     repository: String(raw.repository ?? ""),
     goalId: linkedGoalId(raw.goal_id),
+    savedCommit: typeof source.savedCommit === "string" ? source.savedCommit : undefined,
     executionId:
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
         undefined) as Task["executionId"],

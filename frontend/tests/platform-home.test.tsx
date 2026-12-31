@@ -10,6 +10,9 @@ import { act, render as rtlRender, type RenderOptions } from "@testing-library/r
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { goalState } from "@/lib/goal-view";
+import { mergeTimelineSteps } from "@/components/goal-timeline";
+import * as projectClient from "@/lib/project-client";
 import * as platformClient from "@/lib/platform-client";
 import { __setMockGoalStatus } from "@/lib/platform-client";
 import { HomePage } from "@/routes/home";
@@ -595,5 +598,48 @@ describe("Platform V2 Home Workspace V2", () => {
     await userEvent.click(recent.getByRole("button", { name: /证据缺失目标/ }));
     expect(await screen.findByRole("heading", { name: "证据缺失目标" })).toBeVisible();
     expect(await screen.findByTestId("goal-panel-step-T001")).toHaveTextContent("尚未完成测试");
+  });
+});
+
+describe("checked local saves", () => {
+  const local_save = { commit_sha: "a".repeat(40), trials: { passed: 3, untested: 1 } };
+  const link = { ...COMPLETED_LINKS[0], local_save };
+  const goal = { ...makeGoal("COMPLETED", [link]), repository: "local/nerelan-app-one" };
+
+  it("distinguishes the saved commit from review, leaving other statuses and malformed records alone", () => {
+    expect(goalState(goal)).toMatchObject({ group: "ended", label: "已保存" });
+    expect(goalState(goal).detail).toContain("1 项未测");
+    for (const broken of [undefined, { ...local_save, commit_sha: "bad" },
+      { ...local_save, trials: { passed: 0, untested: 1 } }]) {
+      expect(goalState(makeGoal("COMPLETED", [{ ...link, local_save: broken }])).group).toBe("needs_you");
+    }
+    expect(goalState(makeGoal("COMPLETED", [link, COMPLETED_LINKS[1]])).group).toBe("needs_you");
+    expect(goalState(makeGoal("BLOCKED", [{ ...link, status: "FAILED" }])).group).toBe("stopped");
+    const steps = mergeTimelineSteps(goal);
+    const previous = steps[0].attempts[0];
+    const later = { ...previous, index: 2, task_id: "other", status: "RUNNING" };
+    expect(mergeTimelineSteps(goal, { goal, plan: [], steps: [{ ...steps[0], attempts: [previous, later] }] })[0].local_save).toBeUndefined();
+  });
+
+  it("opens this task's recorded version only on request and does not ask to accept it again", async () => {
+    const client = seededHomeClient();
+    client.setQueryData(["goals", DEMO_ID, "snapshot"], goal);
+    client.setQueryData(["projects"], { canChooseLocal: true, projects: [
+      { repository: goal.repository, repoDir: "D:/tool", defaultBranch: "main", mode: "local", offlineApp: true },
+    ] });
+    const preview = vi.spyOn(projectClient, "previewLocalApp").mockResolvedValue();
+    const user = userEvent.setup();
+    render(<HomePage />, { factory: () => client });
+    const panel = within(await screen.findByRole("region", { name: "本次保存记录" }));
+    expect(panel.getByText("aaaaaaaa")).toBeVisible();
+    expect(panel.getByText(/自动试用通过 3 项 · 1 项未测/)).toBeVisible();
+    expect(screen.queryByText("接受结果")).toBeNull();
+    expect(screen.getByTestId("goal-execution-track")).not.toHaveTextContent("待审查");
+    expect(preview).not.toHaveBeenCalled();
+    await user.dblClick(panel.getByRole("button", { name: "打开这版试用" }));
+    expect(preview).toHaveBeenCalledOnce();
+    expect(preview).toHaveBeenCalledWith({
+      repository: goal.repository, taskId: link.task_id, commitSha: local_save.commit_sha,
+    });
   });
 });

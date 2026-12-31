@@ -214,6 +214,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     repository: String(raw.repository ?? ""),
     backendStatus: (String(raw.backendStatus ?? raw.status ?? "") || undefined) as Task["backendStatus"],
     goalId: linkedGoalId(raw.goal_id),
+    savedCommit: typeof source.savedCommit === "string" ? source.savedCommit : undefined,
     windowId: typeof raw.window_id === "string" ? raw.window_id : undefined,
     hasLocalDraft: raw.has_local_draft === true,
     draftCapture: raw.draftCapture as Task["draftCapture"],
