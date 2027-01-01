@@ -270,6 +270,14 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     "BLOCKED_EXTERNAL",
     "CANCELLED",
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
+  // A cancellation without a result needs no settlement. Keep any actual work or decision visible.
+  const plainCancellation = displayState === "CANCELLED" && !savedVersion && !displayTask.hasLocalDraft
+    && !displayTask.draftPr && !changedPaths.length && !displayTask.validationCommandId
+    && !trialSummary && !checkAssistant && !nextAction && !displayTask.blocker && !displayTask.failureClassification
+    && displayTask.testStatus === "PENDING"
+    && (!displayTask.functionalValidation || displayTask.functionalValidation.status === "UNVERIFIED");
+  const quietRisk = (plainCancellation || queued) && displayTask.riskTier === "UNKNOWN";
+  const quietPolicy = plainCancellation && displayTask.permissionProfile === "ASK_FOR_APPROVAL";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
   const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
   const taskWhatTitle = stop && !displayTask.blocker && !displayTask.failureClassification ? state.label : taskOk
@@ -307,7 +315,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-5 flex flex-col gap-3 border-b border-ra-border pb-4"
     >
-        {isTerminalTask && !savedVersion && (
+        {isTerminalTask && !plainCancellation && !savedVersion && (
           <SettlementCard
             testId="task-settlement-card"
             tone={awaitingReview ? "warn" : taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
@@ -354,7 +362,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             </p>
           </details>
         ) : null}
-      {(!diskWait || displayTask.blocker === "dispatch_quota_wait") && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
+      {!plainCancellation && (!diskWait || displayTask.blocker === "dispatch_quota_wait") && !(savedVersion && trialSummary && !displayTask.blocker && !displayTask.failureClassification) && <dl
         className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs"
         data-testid="task-level-one-meta"
       >
@@ -395,6 +403,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           诊断信息
         </summary>
         <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+          {plainCancellation && !displayTask.functionalValidation && <Meta label="验证" value="未验证" />}
+          {quietPolicy && <Meta label="权限" value={permissionModeLabel(displayTask.permissionProfile)} />}
+          {quietRisk && <Meta label="风险" value={risk.label} />}
           {savedVersion && <Meta label="本机已保存" value={savedVersion} />}
           {offlineApp && <Meta label="起始版本" value={displayTask.branch} />}
           <Meta label="执行器" value={displayTask.executor ?? "—"} />
@@ -416,9 +427,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             <Meta label="原始阻塞原因" value={displayTask.blocker} />
           ) : null}
         </dl>
+        {plainCancellation && displayTask.functionalValidation && validation}
       </details>
 
-      {displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
+      {!plainCancellation && displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
         && trialSummary) && !((checkAssistant || queued) && displayTask.functionalValidation.status === "UNVERIFIED")
         && (stale ? <details className="text-sm">
           <summary className="cursor-pointer">旧版本测试</summary>
@@ -452,8 +464,12 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             返回原需求
           </Link>
         ) : !offlineApp && <span data-testid="task-goal-unavailable">目标关联未提供</span>}
+        <Link to={`/runs?task=${encodeURIComponent(displayTask.id)}`}
+              className="ml-auto inline-flex min-h-6 shrink-0 items-center text-ra-accent hover:underline">
+          运行记录
+        </Link>
       </nav>
-      <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
             <Link
@@ -473,7 +489,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 </span>
               </>
             ) : null}
-            {!offlineApp && <span className="font-mono text-xs text-ra-text-tertiary truncate">
+            {!offlineApp && displayTask.branch !== displayTask.id && <span className="font-mono text-xs text-ra-text-tertiary truncate">
               {displayTask.branch}
             </span>}
           </div>
@@ -485,12 +501,12 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
               <span role="img" aria-label={state.label} title={runtimeTitle(displayState)} className={cn("h-1.5 w-1.5 rounded-full", stateDotColor)} />
               <span title={runtimeTitle(displayState)}>{state.label}</span>
             </Badge>}
-          <Badge className={cn(risk.badge)} dot={risk.dot}>
+          {!quietRisk && <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
-          </Badge>
-          <Badge className="border-ra-border bg-ra-tertiary text-ra-text-secondary">
+          </Badge>}
+          {!quietPolicy && <Badge className="border-ra-border bg-ra-tertiary text-ra-text-secondary">
             {permissionModeLabel(displayTask.permissionProfile)}
-          </Badge>
+          </Badge>}
           <button
             type="button"
             aria-label="编辑权限"
